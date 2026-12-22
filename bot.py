@@ -127,6 +127,137 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO meta VALUES('bank',?)", (bank.digest,))
         if self.db.execute("SELECT v FROM meta WHERE k='bank'").fetchone()[0] != bank.digest:
             raise ValueError("Содержание банка изменилось. Сохраните имеющуюся БД и задайте новый DB_PATH, чтобы не перепутать старые ответы.")
+        # Earlier releases never stored dates. A side table keeps that history
+        # intact; do not guess a finish date for a legacy session.
+        self.db.execute("""CREATE TABLE IF NOT EXISTS completion_times(
+            sid TEXT PRIMARY KEY, finished_at INTEGER NOT NULL)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS profile_sessions
+            ON sessions(uid,mode,finished)""")
+        self.profile_offset = self._profile_offset(os.getenv("PDD_UTC_OFFSET", "+05:00"))
+
+        # No names, Telegram handles or action log are needed for audience totals.
+        # Legacy members are known, but their old visit dates are not.
+        with self.db:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS visitors(
+                uid INTEGER PRIMARY KEY, first_seen INTEGER, last_seen INTEGER)""")
+            self.db.execute("""INSERT OR IGNORE INTO visitors(uid)
+                SELECT uid FROM panels WHERE uid>0
+                UNION SELECT uid FROM sessions WHERE uid>0
+                UNION SELECT uid FROM events WHERE uid>0""")
+
+    def touch_user(self, uid):
+        """Record one authenticated private interaction, never an unsolicited update."""
+        if type(uid) is not int or uid <= 0 or uid >= 2**63:
+            raise ValueError("Invalid private user ID")
+        now = int(time.time())
+        with self.db:
+            self.db.execute("""INSERT INTO visitors(uid,first_seen,last_seen) VALUES(?,?,?)
+                ON CONFLICT(uid) DO UPDATE SET last_seen=excluded.last_seen
+                WHERE visitors.last_seen IS NULL OR visitors.last_seen < excluded.last_seen""",
+                (uid, now, now))
+
+    def users_stats(self):
+        """Anonymous global counters; time windows use local calendar days."""
+        now = int(time.time())
+        day0 = ((now + self.profile_offset) // 86400) * 86400 - self.profile_offset
+        week0 = day0 - 6 * 86400
+        # A single SELECT gives a consistent snapshot even as other sessions finish.
+        row = self.db.execute("""
+            WITH audience AS (
+                SELECT COUNT(*) AS users_total, COUNT(last_seen) AS tracked_users,
+                    COUNT(CASE WHEN last_seen BETWEEN :day AND :now THEN 1 END) AS active_today,
+                    COUNT(CASE WHEN last_seen BETWEEN :week AND :now THEN 1 END) AS active_7d,
+                    COUNT(CASE WHEN first_seen BETWEEN :day AND :now THEN 1 END) AS new_today,
+                    COUNT(CASE WHEN first_seen BETWEEN :week AND :now THEN 1 END) AS new_7d
+                FROM visitors
+            ), learning AS (
+                SELECT COUNT(DISTINCT uid) AS learning_users,
+                    COUNT(CASE WHEN mode='ticket' AND finished=1 THEN 1 END) AS tickets_finished,
+                    COUNT(CASE WHEN mode='practice' AND finished=1 THEN 1 END) AS practice_finished,
+                    COUNT(CASE WHEN mode='ticket' AND finished=0 THEN 1 END) AS open_tickets
+                FROM sessions WHERE mode IN ('ticket','practice')
+            ), results AS (
+                SELECT s.sid, s.mode, COUNT(*) AS n, SUM(e.correct) AS good
+                FROM sessions s JOIN events e ON e.sid=s.sid AND e.uid=s.uid
+                WHERE s.finished=1 AND s.mode IN ('ticket','practice')
+                GROUP BY s.sid, s.mode
+            ), answers AS (
+                SELECT COALESCE(SUM(n),0) AS answers_total,
+                    COALESCE(SUM(good),0) AS answers_correct,
+                    COUNT(CASE WHEN mode='ticket' AND n=good THEN 1 END) AS tickets_perfect
+                FROM results
+            )
+            SELECT * FROM audience CROSS JOIN learning CROSS JOIN answers
+            """, {"now": now, "day": day0, "week": week0}).fetchone()
+        return dict(row)
+
+    @staticmethod
+    def _profile_offset(value):
+        """Fixed local offset in seconds. No system time zone database needed."""
+        m = re.fullmatch(r"([+-])(\d{2}):(\d{2})", value.strip())
+        if not m:
+            raise ValueError("PDD_UTC_OFFSET: укажите смещение в формате +05:00.")
+        h, minutes = int(m[2]), int(m[3])
+        if h > 14 or minutes > 59 or (h == 14 and minutes):
+            raise ValueError("PDD_UTC_OFFSET: допустимый диапазон от -14:00 до +14:00.")
+        return (1 if m[1] == "+" else -1) * (3600 * h + 60 * minutes)
+
+    def profile(self, uid):
+        """Per-user metrics; only completed sessions count. Dates start on upgrade."""
+        with self.db:
+            tickets = self.db.execute("""
+                SELECT s.target, c.finished_at, MAX(e.seq) AS last_event,
+                       CASE WHEN MIN(e.correct) = 1 THEN 1 ELSE 0 END AS perfect
+                  FROM sessions s
+                  LEFT JOIN completion_times c ON c.sid = s.sid
+                  LEFT JOIN events e ON e.sid = s.sid AND e.uid = s.uid
+                 WHERE s.uid=? AND s.mode='ticket' AND s.finished=1
+                 GROUP BY s.sid ORDER BY last_event, s.sid
+                """, (uid,)).fetchall()
+            by_question = self.question_stats(uid)
+
+        now_day = (int(time.time()) + self.profile_offset) // 86400
+        dates = sorted({(r["finished_at"] + self.profile_offset) // 86400 for r in tickets
+                        if r["finished_at"] is not None})
+        run = best = 0
+        previous = None
+        for day in dates:
+            if day > now_day: break
+            run = run + 1 if previous is not None and day == previous + 1 else 1
+            best = max(best, run)
+            previous = day
+        active_days = run if previous in (now_day, now_day - 1) else 0
+        perfect_run = 0
+        for r in reversed(tickets):
+            if not r["perfect"]: break
+            perfect_run += 1
+
+        # Number of distinct questions prevents repeated answers to a single
+        # question from defining a whole topic as strong or weak.
+        totals = {}
+        attempts = correct = 0
+        for qid, (wrong, n, _) in by_question.items():
+            attempts += n; correct += n - wrong
+            for topic in self.bank.by_id[qid]["topics"]:
+                a = totals.setdefault(topic, [0, 0, 0])
+                a[0] += n - wrong; a[1] += n; a[2] += 1
+        ranked = [(t, good, n) for t, (good, n, unique) in totals.items()
+                  if n >= 5 and unique >= 3]
+        strong = sorted((r for r in ranked if 5*r[1] >= 4*r[2]),
+                        key=lambda r: (-r[1]/r[2], -r[2], r[0]))
+        weak = sorted((r for r in ranked if 10*r[1] < 7*r[2]),
+                      key=lambda r: (r[1]/r[2], -r[2], r[0]))
+        return {
+            "tickets_total": len(tickets),
+            "tickets_unique": len({r["target"] for r in tickets}),
+            "tickets_perfect": sum(r["perfect"] for r in tickets),
+            "perfect_streak": perfect_run,
+            "dated_tickets": sum(r["finished_at"] is not None for r in tickets),
+            "streak_days": active_days, "best_streak_days": best,
+            "strong": strong[:3], "weak": weak[:3],
+            "correct_answers": correct, "total_answers": attempts,
+        }
+
     def get(self, uid, sid):
         row = self.db.execute("SELECT * FROM sessions WHERE uid=? AND sid=?", (uid,sid)).fetchone()
         if row is None:
@@ -209,7 +340,10 @@ class Store:
             missing = [str(i+1) for i,qid in enumerate(s.ids) if qid not in s.answers]
             if missing:
                 raise UserError("Остались вопросы: " + ", ".join(missing) + ". Ответьте на каждый.")
-            self.db.execute("UPDATE sessions SET finished=1 WHERE uid=? AND sid=?",(uid,sid))
+            marked = self.db.execute("UPDATE sessions SET finished=1 WHERE uid=? AND sid=? AND finished=0", (uid,sid))
+            if not marked.rowcount:
+                return self.get(uid,sid)
+            self.db.execute("INSERT INTO completion_times(sid,finished_at) VALUES(?,?)", (sid, int(time.time())))
             self.db.executemany("INSERT INTO events(uid,sid,qid,correct) VALUES(?,?,?,?)",[(uid,sid,qid,int(s.answers[qid]==self.bank.by_id[qid]["correct"])) for qid in s.ids])
         return self.get(uid,sid)
 
@@ -280,53 +414,159 @@ class App:
     def __init__(self,api,store):
         self.api,self.store,self.bank = api,store,store.bank
 
-    def _render(self,uid,body,rows,*,photo=None,force=False,fallback=None):
-        nonce = secrets.token_hex(4)
-        markup={"inline_keyboard":[[{"text":str(label),"callback_data":nonce+":"+action} for label,action in row] for row in rows if row]}
-        prev=self.store.panel(uid)
-        kind="photo" if photo else "text"
-        # Edit a photo in place, or replace a text panel. Telegram cannot turn a photo into a text bubble.
-        edit=bool(not force and prev and prev["kind"]==kind and prev["mid"]>0)
-        base={"chat_id":uid,"reply_markup":markup}
-        if edit: base["message_id"]=prev["mid"]
-        def issue(editing):
-            pa=dict(base)
-            if editing: pa["message_id"]=prev["mid"]
-            else: pa.pop("message_id",None)
-            if photo:
-                if editing:
-                    pa["media"]={"type":"photo","media":"attach://picture","caption":body,"parse_mode":"HTML"}
-                    return self.api.call("editMessageMedia",pa,photo=photo)
-                pa.update(caption=body,parse_mode="HTML")
-                return self.api.call("sendPhoto",pa,photo=photo)
-            pa.update(text=body,parse_mode="HTML")
-            return self.api.call("editMessageText" if editing else "sendMessage",pa)
-        try:
+    def _menu_banner(self):
+        """Stable neutral graphic: leaving a question must never leave its diagram on screen."""
+        if not hasattr(self, "_banner_bytes"):
+            from PIL import Image, ImageDraw, ImageFont
+            im = Image.new("RGB", (880, 148), "#F1F5FC")
             try:
-                result=issue(edit)
-            except TelegramError as ex:
-                # Missing or outdated target: a fresh panel is safe only after Telegram rejected the edit.
-                if not edit or ex.code!=400 or not any(k in ex.description.lower() for k in ("message to edit", "can't be edited", "cannot be edited","message_id_invalid")): raise
-                edit=False
-                result=issue(False)
-        except TelegramError as ex:
-            if photo and fallback and ex.code in (400,413):
-                return self._render(uid,fallback,rows,force=True)
-            raise
-        mid=result.get("message_id",prev["mid"] if edit else 0) if isinstance(result,dict) else prev["mid"] if edit else 0
-        self.store.save_panel(uid,nonce,mid,kind)
+                d = ImageDraw.Draw(im)
+                d.rounded_rectangle((36,30,124,118), radius=25, fill="#0867D9")
+                d.line([(56,98),(70,51)], fill="white", width=5)
+                d.line([(104,98),(90,51)], fill="white", width=5)
+                for y in (57,74,91): d.line((80,y,80,y+7),fill="white",width=3)
+                fdir=ROOT/"assets"/"fonts"
+                title=ImageFont.truetype(str(fdir/"Inter_700Bold.ttf"),42)
+                sub=ImageFont.truetype(str(fdir/"Inter_400Regular.ttf"),22)
+                d.text((154,72),"ПДД / ПРАКТИКА",font=title,fill="#16263B",anchor="lm")
+                d.text((835,74),"by loonya",font=sub,fill="#455E7D",anchor="rm")
+                out=io.BytesIO(); im.save(out, format="PNG")
+                self._banner_bytes=out.getvalue()
+            finally:
+                im.close()
+        return self._banner_bytes
 
-    def home(self,uid,force=False):
-        text=("<b>ПДД · ваша практика</b>\n\n"
-              "Пособие удобно читать. Здесь можно проверить, что вы действительно поняли.\n\n"
-              "<b>Решать билеты</b>\nВопрос и схема на одной чистой карточке. Не уверены? Отложите вопрос и вернитесь к нему позже. Ход сохранится.\n\n"
-              "<b>Работа над ошибками</b>\nПосле завершения вы увидите, где ошиблись и почему другой ответ верный. "
-              "Бот запомнит трудные темы и соберёт отдельную тренировку по вашим ответам.\n\n"
-              "Всё в Telegram, без отдельного приложения.\n"
-              "<i>Учебный тренажёр. Версия и источник банка: /source.</i>")
+    def _render(self,uid,body,rows,*,photo=None,fallback=None):
+        """Maintain one bot-owned message. Change its id only on a confirmed replacement."""
+        prev=self.store.panel(uid)
+        old_id=int(prev["mid"]) if prev and prev["mid"] else 0
+        old_kind=prev["kind"] if old_id else None
+        nonce=secrets.token_hex(4)
+        markup={"inline_keyboard":[[{"text":str(label),"callback_data":nonce+":"+action}
+                                    for label,action in row] for row in rows if row]}
+        base={"chat_id":uid,"reply_markup":markup}
+
+        def text_target(text):
+            shown=html.unescape(re.sub(r"<[^>]*>", "", text))
+            if old_kind in ("photo","banner") and len(shown.encode("utf-16-le"))//2<=1024:
+                try:
+                    return ("banner",text,self._menu_banner())
+                except (ImportError,OSError,ValueError):
+                    pass
+            return ("text",text,None)
+
+        def display(target,editing):
+            kind,text,data=target
+            pa=dict(base)
+            if editing: pa["message_id"]=old_id
+            if kind=="text":
+                pa.update(text=text,parse_mode="HTML")
+                return self.api.call("editMessageText" if editing else "sendMessage",pa)
+            if editing and kind==old_kind=="banner":
+                pa.update(caption=text,parse_mode="HTML")
+                return self.api.call("editMessageCaption",pa)
+            if editing:
+                pa["media"]={"type":"photo","media":"attach://picture","caption":text,"parse_mode":"HTML"}
+                return self.api.call("editMessageMedia",pa,photo=data)
+            pa.update(caption=text,parse_mode="HTML")
+            return self.api.call("sendPhoto",pa,photo=data)
+
+        def deliver(target):
+            # Telegram can add media to a text message but can't remove media to make it text.
+            edit=bool(old_id and not (target[0]=="text" and old_kind!="text"))
+            try:
+                return display(target,edit),edit
+            except TelegramError as ex:
+                missing=any(k in ex.description.lower() for k in
+                            ("message to edit", "can't be edited","cannot be edited","message_id_invalid"))
+                if not edit or ex.code!=400 or not missing:
+                    raise
+                return display(target,False),False
+
+        target=("photo",body,photo) if photo is not None else text_target(body)
+        try:
+            result,edited=deliver(target)
+        except TelegramError as ex:
+            if target[0]=="text" or ex.code not in (400,413):
+                raise
+            # Invalid or rejected media: keep all navigation and distinguish absent diagrams.
+            recovery=fallback or body
+            target=text_target(recovery) if target[0]=="photo" else ("text",recovery,None)
+            try:
+                result,edited=deliver(target)
+            except TelegramError as retry:
+                if target[0]!="banner" or retry.code not in (400,413): raise
+                target=("text",recovery,None)
+                result,edited=deliver(target)
+
+        mid=(result.get("message_id") if isinstance(result,dict) else None)
+        if edited and not mid: mid=old_id
+        if type(mid) is not int or mid<=0:
+            raise ConnectionError("Telegram не подтвердил номер панели.")
+        self.store.save_panel(uid,nonce,mid,target[0])
+        if not edited and old_id and old_id!=mid:
+            # Never delete a user's command, or clean up before the new panel is acknowledged.
+            try: self.api.call("deleteMessage",{"chat_id":uid,"message_id":old_id})
+            except (TelegramError,ConnectionError):
+                logging.info("Старая панель осталась в чате; кнопки уже неактивны.")
+
+    def home(self,uid):
+        text=("<b>🚦 ПДД / Практика</b>\n\n"
+              "Решай билеты в своём темпе. Прогресс сохранится.\n"
+              "После финиша разбери ошибки и потренируй сложные темы.\n\n"
+              "<i>Источник билетов: /source</i>")
         if self.bank.demo:
-            text="<b>ДЕМО · 1 авторский билет</b>\nНе официальные экзаменационные вопросы. Статистика демо ведётся отдельно.\n\n"+text
-        self._render(uid,text,[[(TICKETS,"tickets")],[(WEAK,"weak:0")]],force=force)
+            text="<b>ДЕМО · 1 авторский билет</b>\nНе экзаменационные вопросы.\n\n"+text
+        self._render(uid,text,[[("🎫 "+TICKETS,"tickets")],[("🎯 "+WEAK,"weak:0"),("👤 Профиль","profile")]])
+
+    def profile(self,uid):
+        p=self.store.profile(uid)
+        lines=["<b>👤 Твой профиль</b>","",
+               f"🎫 <b>Билеты:</b> {p['tickets_unique']} из {len(self.bank.tickets)} разных",
+               f"Всего завершено: {p['tickets_total']} · без ошибок: {p['tickets_perfect']}",
+               f"🔥 <b>Серия:</b> {p['streak_days']} дн. подряд · рекорд: {p['best_streak_days']} дн.",
+               f"🏆 <b>Без ошибок подряд:</b> {p.get('perfect_streak', 0)}"]
+        if p['total_answers']:
+            n=p['total_answers']; k=p['correct_answers']
+            lines.append(f"Точность: {100*k/n:.0f}% ({k}/{n})")
+        if p.get('dated_tickets',p['tickets_total'])<p['tickets_total']:
+            lines.append("<i>Старые билеты учтены в итогах, но без даты для серии.</i>")
+        for name,key in [("💪 Сильные темы","strong"),("🎯 Стоит повторить","weak")]:
+            lines.extend(["",f"<b>{name}</b>"])
+            for topic,correct,n in p[key][:3]:
+                lines.append(f"• {esc(topic)}: {100*correct/n:.0f}% ({correct}/{n})")
+            if not p[key]: lines.append("Пока нет" if p['total_answers'] else "Пока нет ответов")
+        lines+=["","<i>Для оценки темы: от 5 ответов на 3 разных вопроса.</i>"]
+        self._render(uid,"\n".join(lines),[[("🎫 Билеты","tickets"),("🎯 Ошибки","weak:0")],[("‹ В меню","home")]])
+
+    # Match the Telegram-authenticated sender's numeric id, not a username, forwarded
+    # origin, callback arguments or nickname. The allowlisted id need not appear in source.
+    _USERS_ADMIN_DIGEST = "7189a5a972e0a219e40d87deba1ef7329c8ead0c1519e255f618f37aeb879aef"
+
+    def _users_allowed(self, uid):
+        return (type(uid) is int and uid > 0 and
+                hashlib.sha256(str(uid).encode("ascii")).hexdigest() == self._USERS_ADMIN_DIGEST)
+
+    def users(self,uid):
+        if not self._users_allowed(uid): raise UserError("Недоступно.")
+        self.store.touch_user(uid)
+        d=self.store.users_stats()
+        a,c=d['answers_total'],d['answers_correct']
+        precision=(f"{100*c/a:.0f}% ({c}/{a})" if a else "—")
+        text=("<b>📊 Статистика бота</b>\n\n"
+              f"👥 Пользователей: <b>{d['users_total']}</b> · начали занятия: {d['learning_users']}\n"
+              f"Активны сегодня: {d['active_today']} · за 7 дней: {d['active_7d']}\n"
+              f"Новые сегодня: {d['new_today']} · за 7 дней: {d['new_7d']}\n\n"
+              f"🎫 Билетов завершено: <b>{d['tickets_finished']}</b> · без ошибок: {d['tickets_perfect']}\n"
+              f"Незавершённых билетов: {d['open_tickets']}\n"
+              f"Тренировок по ошибкам завершено: {d['practice_finished']}\n"
+              f"Точность по завершённым занятиям: {precision}\n"
+              f"Ответов: {a} · верных: {c}\n\n"
+              "<i>Активность и даты новых пользователей считаются с обновления. "
+              "7 дней включают сегодня.</i>")
+        if d['tracked_users'] < d['users_total']:
+            text+=f"\n<i>Заходили после обновления: {d['tracked_users']} из {d['users_total']}.</i>"
+        self._render(uid,text,[[("🔄 Обновить","users:refresh"),("‹ Меню","users:home")]])
 
     def source(self,uid):
         paths=[self.bank.root/"pdd_content"/("demo_metadata.json" if self.bank.demo else "metadata.json")]
@@ -345,7 +585,7 @@ class App:
         sources=sorted({q["source"] for q in self.bank.by_id.values()})
         edition=meta.get("edition") or ("Авторский учебный комплект · версия 1, не официальные билеты." if self.bank.demo else "Дата редакции поставщиком не указана.")
         pub=meta.get("source") or "; ".join(sources[:3])
-        self._render(uid,"<b>О банке вопросов</b>\n\n"+f"Источник: {esc(str(pub)[:1400])}\n"
+        self._render(uid,"<b>О банке вопросов</b>\n\n"+f"Источник: {esc(str(pub)[:390])}\n"
                      +f"Редакция: {esc(str(edition)[:260])}\nБилетов: {len(self.bank.tickets)} · вопросов: {len(self.bank.by_id)}.\n"
                      +"\nЭто самостоятельный учебный тренажёр, не сервис Дрома или Госавтоинспекции. "
                      +"Актуальность редакции для экзамена сверяйте с Госавтоинспекцией.", [[("В меню","home")]])
@@ -356,7 +596,7 @@ class App:
         rows=chunks(pairs,5)
         last=self.store.db.execute("SELECT sid FROM events WHERE uid=? ORDER BY seq DESC LIMIT 1",(uid,)).fetchone()
         if last: rows.append([("Последний разбор",f"report:{last[0]}")])
-        self._render(uid,f"<b>{head}</b>\n\nВыберите номер. Если билет уже начат, вы вернётесь к сохранённому вопросу.",rows+[[("В меню","home")]])
+        self._render(uid,f"<b>🎫 {head}</b>\n\nВыбери номер. Начатый билет откроется на сохранённом вопросе.",rows+[[("В меню","home")]])
 
     def title(self,s):
         prefix="Демо · " if self.bank.demo else ""
@@ -386,7 +626,7 @@ class App:
             fallback=f"{head}\n\n{esc(q['question'])}\n{opttext}\n\n{detail}"
         else:
             head=f"<b>{esc(short_title)} · вопрос {number}</b>"
-            selected=f"Ваш выбор: {ans+1}. Его можно изменить." if ans is not None else "Выберите номер ответа."
+            selected=f"Выбрано: {ans+1}" if ans is not None else "Выбери ответ ↓"
             cap=head+"\n"+f"Отвечено: {len(s.answers)} из {len(s.ids)}. {selected}"
             if s.mode=="practice": cap+="\n"+f"Билет {q['ticket']} · вопрос {q['number']}"
             rows=chunks([(f"{'✓ ' if ans==j else ''}{j+1}",f"a:{sid}:{i}:{j}") for j in range(len(q["options"]))],5)
@@ -436,7 +676,7 @@ class App:
             sel=s.answers[s.ids[i]]
             lines+=["",f"Ваш выбор: {sel+1}. {q['options'][sel]}",f"Верный ответ: {q['correct']+1}. {q['options'][q['correct']]}","",q["explanation"]]
         text="\n".join(lines)
-        pages=chunks(text,2200)
+        pages=chunks(text,500)  # keeps even emoji-only pages inside a 1024-unit caption
         if not 0<=page<len(pages): raise UserError("Страница не найдена.")
         prefix=f"{'ex' if review else 'txt'}:{s.sid}:{i}"
         nav=[]
@@ -449,11 +689,11 @@ class App:
         if s.finished: return self.report(uid,s)
         rows=chunks([(f"{'✓ ' if qid in s.answers else ''}{i+1}",f"q:{s.sid}:{i}") for i,qid in enumerate(s.ids)],5)
         rows.extend([[("К пропущенному",f"skip:{s.sid}"),("Завершить",f"f:{s.sid}")],[("В меню","home")]])
-        self._render(uid,f"<b>{esc(self.title(s))}</b>\n\nОтвечено {len(s.answers)} из {len(s.ids)}. Галочка означает, что вариант уже выбран. Ответ можно изменить.",rows)
+        self._render(uid,f"<b>{esc(self.title(s))}</b>\n\nГотово: {len(s.answers)}/{len(s.ids)}. ✓ — ответ выбран.",rows)
 
     def report(self,uid,s):
         errs=self.store.wrong(s)
-        desc=(f"Ошибки: {', '.join(str(i+1) for i in errs)}. Откройте номер для разбора." if errs else "Без ошибок. Все ответы верны.")
+        desc=(f"Ошибки: {', '.join(str(i+1) for i in errs)}. Откройте номер для разбора." if errs else "🎉 Без ошибок!")
         rows=chunks([(str(i+1),f"r:{s.sid}:{i}") for i in errs],5)
         if s.mode=="ticket": rows.append([("Решить ещё раз",f"t:{s.target}"),("Другой билет","tickets")])
         rows.extend([[(WEAK,"weak:0")],[("В меню","home")]])
@@ -462,15 +702,14 @@ class App:
     def weak(self,uid,page=0):
         stats=self.store.topic_stats(uid)
         if not stats:
-            return self._render(uid,"<b>Работа над ошибками</b>\n\nПока нет ошибок в завершённых попытках. Решите билет, и здесь появятся темы для повторения.",[[(TICKETS,"tickets")],[("В меню","home")]])
+            return self._render(uid,"<b>🎯 Работа над ошибками</b>\n\nПока нет ошибок. Заверши билет, чтобы увидеть разбор.",[[(TICKETS,"tickets")],[("В меню","home")]])
         pages=chunks(stats,7)
         if not 0<=page<len(pages): raise UserError("Страница не найдена.")
-        lines=["<b>Работа над ошибками</b>","","Сначала темы с большей долей ошибок. При равной доле выше та, где ошибок больше."]
+        lines=["<b>🎯 Работа над ошибками</b>","","Ошибки / ответы по теме:"]
         rows=[]
         for idx,(t,w,n) in enumerate(pages[page],1):
             lines.append(f"{idx}. <b>{esc(t)}</b> · {w}/{n} ({100*w/n:.0f}%)")
             rows.append([(f"{idx} · {t[:48]}",f"theme:{self.bank.topics.index(t)}")])
-        lines+=["","Дробь = ошибки / ответы. Тренировка: до 20 вопросов. Сначала недавние и частые ошибки, затем другие вопросы выбранной темы."]
         qs=self.store.question_stats(uid)
         difficult=sorted([(qid,w,n,last) for qid,(w,n,last) in qs.items() if w],key=lambda x:(-x[1],-x[1]/x[2],not x[3],x[0]))[:3]
         if difficult:
@@ -487,7 +726,13 @@ class App:
     def dispatch(self,uid,action):
         p=action.split(":")
         cmd=p[0]
+        if cmd=="users":
+            if not self._users_allowed(uid): raise UserError("Недоступно.")
+            if p==["users","refresh"]: return self.users(uid)
+            if p==["users","home"]: return self.home(uid)
+            raise UserError("Недоступно.")
         if cmd=="home": return self.home(uid)
+        if cmd=="profile": return self.profile(uid)
         if cmd=="tickets": return self.tickets(uid)
         if cmd=="t" and len(p)==2: return self.show(uid,self.store.ticket(uid,int(p[1])))
         if cmd=="weak" and len(p)==2: return self.weak(uid,int(p[1]))
@@ -529,26 +774,38 @@ class App:
         if cb:
             m=cb.get("message") or {}; chat=m.get("chat") or {}
             uid=(cb.get("from") or {}).get("id")
-            if type(uid) is not int or chat.get("type")!="private" or uid!=chat.get("id"):
+            if (type(uid) is not int or uid<=0 or (cb.get("from") or {}).get("is_bot")
+                    or chat.get("type")!="private" or type(chat.get("id")) is not int or uid!=chat["id"]):
                 self.cb_answer(cb["id"],"Бот работает только в личном чате.",True); return
             nonce,_,action=str(cb.get("data") or "").partition(":")
             panel=self.store.panel(uid)
-            if not panel or nonce!=panel["nonce"] or (panel["mid"] and m.get("message_id")!=panel["mid"]):
+            if (not panel or not panel["mid"] or nonce!=panel["nonce"]
+                    or m.get("message_id")!=panel["mid"]):
                 self.cb_answer(cb["id"],"Это старая карточка. Используйте последнюю или /start.",True); return
             try: self.dispatch(uid,action)
             except UserError as ex: self.cb_answer(cb["id"],str(ex),True); return
             except (ValueError,IndexError) as ex:
                 logging.info("Некорректная кнопка (%s)",type(ex).__name__)
                 self.cb_answer(cb["id"],"Карточка недоступна. Откройте /start.",True); return
+            if action!="users:refresh": self.store.touch_user(uid)
             self.cb_answer(cb["id"]); return
         chat=msg.get("chat") or {}
         uid=(msg.get("from") or {}).get("id")
-        if type(uid) is not int or chat.get("type")!="private" or uid!=chat.get("id"): return
-        text=msg.get("text") or ""
+        if (type(uid) is not int or uid<=0 or (msg.get("from") or {}).get("is_bot")
+                or chat.get("type")!="private" or type(chat.get("id")) is not int or uid!=chat["id"]): return
+        text=msg.get("text")
+        if not isinstance(text,str) or not text.strip(): return
+        command=text.split(maxsplit=1)[0].split("@",1)[0]
+        if command=="/users":
+            if not self._users_allowed(uid) or any(k in msg for k in
+                    ("forward_origin","forward_date","forward_from","forward_from_chat","sender_chat")): return
+            return self.users(uid)
+        self.store.touch_user(uid)
         if text.split("@",1)[0].split(" ",1)[0] == "/source": return self.source(uid)
+        if text.split("@",1)[0] in ("/profile","Профиль"): return self.profile(uid)
         if text in ("/tickets",TICKETS): return self.tickets(uid)
         if text in ("/mistakes",WEAK): return self.weak(uid)
-        return self.home(uid,force=True)
+        return self.home(uid)
 
 
 def preflight(bank):
