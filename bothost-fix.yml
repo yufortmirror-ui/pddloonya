@@ -1,0 +1,142 @@
+name: Fix BotHost image paths
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-patch:
+    if: github.repository == 'yufortmirror-ui/pddloonya' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out this exact commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Verify the audited source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Refuse to transform a different project or run tests from unreviewed code.
+          actual=$(git ls-tree -r HEAD | awk -F '\t' '$2 != ".github/workflows/bothost-fix.yml"' | sha256sum | cut -d' ' -f1)
+          if [[ "$actual" != "dbed3969fab6924d2b7930fce268a698ab274e996f97b773bba512246a009dc8" ]]; then
+            echo "Source files have changed since the verified revision 0f97978. No changes were published." >&2
+            exit 1
+          fi
+
+      - name: Separate static questions from runtime data
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYCODE'
+          import json
+          from pathlib import Path
+          from hashlib import sha256
+          import re, subprocess
+
+          def check(ok, msg):
+              if not ok: raise SystemExit(msg)
+          def edit(file, replacements):
+              p=Path(file)
+              s=p.read_text("utf-8")
+              for old,new,count in replacements:
+                  check(s.count(old)==count, f"Unexpected layout: {file}: {old!r}; migration cancelled")
+                  s=s.replace(old,new)
+              p.write_text(s,"utf-8")
+
+          old=Path('data'); new=Path('pdd_content')
+          check(not new.exists(), "pdd_content already exists; no changes published.")
+          source=old/'questions.json'
+          before=source.read_text('utf-8')
+          rows=json.loads(before)
+          refs=[q['image'] for q in rows if q.get('image')]
+          check(len(rows)==800 and len(set(refs))==len(refs)==548 and
+                all(re.fullmatch(r'data/images/t[0-9]{2}q[0-9]{2}\.webp', r) for r in refs), "Unexpected bank or image paths.")
+          expected={str(old/x) for x in ('questions.json','metadata.json','SOURCES.md','IMPORT.md')}|set(refs)
+          tracked=set(subprocess.check_output(['git','ls-files','--','data'],text=True).splitlines())
+          check(tracked==expected, 'Unrecognized, missing or additional tracked files in data. Nothing published.')
+          check(all(Path(x).is_file() and not Path(x).is_symlink() for x in expected), 'Missing asset or unexpected symlink.')
+          hashes={Path(r).name:sha256(Path(r).read_bytes()).digest() for r in refs}
+          new.mkdir()
+          (new/'images').mkdir()
+          for name in sorted(expected):
+              p=Path(name); p.rename(new/p.relative_to(old))
+          changed=before.replace('"data/images/','"pdd_content/images/')
+          after=json.loads(changed)
+          for a,b in zip(rows,after,strict=True):
+              aa=a.copy()
+              if aa['image']: aa['image']='pdd_content/'+aa['image'].split('/',1)[1]
+              check(aa==b,"Unexpected change in bank")
+          (new/'questions.json').write_text(changed,'utf-8')
+          check(all(sha256((new/'images'/k).read_bytes()).digest()==v for k,v in hashes.items()),"Image bytes changed")
+          edit('bot.py',[
+           ('self.bank.root/"data"/','self.bank.root/"pdd_content"/',1),
+           (r'^data/banks/',r'^pdd_content/banks/',1),
+           ('ROOT/"data"/"demo_questions.json"','ROOT/"pdd_content"/"demo_questions.json"',1),
+           ('ROOT/"data"/"questions.json"','ROOT/"pdd_content"/"questions.json"',1),
+           ('data/IMPORT.md','pdd_content/IMPORT.md',1)])
+          edit('test_bot.py',[
+           ('ROOT / "data" / "questions.json"','ROOT / "pdd_content" / "questions.json"',1),
+           ('ROOT/"data"/"demo_questions.json"','ROOT/"pdd_content"/"demo_questions.json"',1)])
+          edit('tools/import_bank.py',[
+           ("f'data/banks/","f'pdd_content/banks/",1),
+           ("output.name != 'data'","output.name != 'pdd_content'",1),
+           ("называться data.","называться pdd_content.",1),
+           ("default=ROOT/'data'","default=ROOT/'pdd_content'",1)])
+          edit('tests/test_import_bank.py',[("self.root/'data'","self.root/'pdd_content'",1)])
+          edit('pdd_content/IMPORT.md',[('data/questions.json','pdd_content/questions.json',1),('data/banks/','pdd_content/banks/',1)])
+          edit('Dockerfile',[
+           ('DB_PATH=/data/progress.sqlite3','DB_PATH=/app/data/progress.sqlite3',1),
+           ('mkdir -p /data','mkdir -p /app/data',1),('VOLUME ["/data"]','VOLUME ["/app/data"]',1)])
+          edit('README_HOSTING.md',[
+           ('data/SOURCES.md','pdd_content/SOURCES.md',1),
+           ('включая `data` и `assets`','включая `pdd_content` и `assets`',1),
+           ('/data/progress.sqlite3','/app/data/progress.sqlite3',1),
+           ('volume /data','volume /app/data',1)])
+          with Path('README_HOSTING.md').open('a', encoding='utf-8') as f:
+              f.write('\n## Bothost\n\n`pdd_content/` содержит банк вопросов и неизменённые рисунки. `/app/data/` только для изменяемых файлов. Приложение использует DB_PATH, если переменная задана. Перед сменой пути существующей базы остановите бота и сохраните резервную копию (включая файлы WAL/SHM, если они есть). Не удаляйте старый том и не загружайте базу с данными пользователей в GitHub.\n')
+          # Do not stage any local runtime database or credential. Keep pre-existing ignore rules.
+          for name in ('.gitignore','.dockerignore'):
+              p=Path(name)
+              current=p.read_text('utf-8') if p.exists() else ''
+              rules=['data/','.env','.env.*','bot_token.txt','*.sqlite3','*.sqlite3-wal','*.sqlite3-shm','__pycache__/','.venv/']
+              if name=='.dockerignore': rules.append('.git')
+              missing=[s for s in rules if s not in current.splitlines()]
+              if missing: p.write_text(current+('' if not current or current.endswith('\n') else '\n')+'\n'.join(missing)+'\n','utf-8')
+          print('800 questions and 548 unmodified illustrations moved outside the BotHost runtime volume.')
+          PYCODE
+
+      - name: Validate questions, pictures and regression tests (no bot token)
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pdd-qa"
+          P="$RUNNER_TEMP/pdd-qa/bin/python"
+          "$P" -m pip install --only-binary=:all: -r requirements.txt
+          "$P" bot.py --check
+          "$P" -m unittest -q test_bot
+          "$P" -m unittest discover -s tests -q
+
+      - name: Publish proposed changes on a separate branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch="fix/bothost-images-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git switch -c "$branch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Only stage the known migration files; never include runtime data, credentials or logs.
+          git add -u -- data
+          git add -- .gitignore .dockerignore bot.py Dockerfile pdd_content/ README_HOSTING.md test_bot.py tests/test_import_bank.py tools/import_bank.py
+          git commit -m "Keep traffic diagrams outside BotHost's persistent data volume"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          printf '## Готово: 800 вопросов, 548 схем\n\n[Создать pull request в main](%s/%s/compare/main...%s?expand=1)\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$branch" >> "$GITHUB_STEP_SUMMARY"
