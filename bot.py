@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import http.client
 import io
 import json
 import logging
@@ -264,16 +265,23 @@ class Store:
             raise UserError("Эта попытка недоступна.")
         return Session(row["sid"],row["uid"],row["mode"],row["target"],json.loads(row["ids"]),row["pos"],json.loads(row["answers"]),bool(row["finished"]))
 
+    def _lock_session_write(self):
+        # sqlite3 begins a deferred transaction at the first write, not the
+        # preceding SELECT. Reserve the writer before any read-modify-write.
+        if not self.db.in_transaction:
+            self.db.execute("BEGIN IMMEDIATE")
+
     def _open(self, uid, mode, target, ids):
-        row = self.db.execute("SELECT sid FROM sessions WHERE uid=? AND mode=? AND target=? AND NOT finished", (uid,mode,target)).fetchone()
-        if row:
-            return self.get(uid,row[0])
-        if not ids:
-            raise UserError("Для этой тренировки пока нет вопросов.")
-        sid = secrets.token_hex(7)
         with self.db:
+            self._lock_session_write()
+            row = self.db.execute("SELECT sid FROM sessions WHERE uid=? AND mode=? AND target=? AND NOT finished", (uid,mode,target)).fetchone()
+            if row:
+                return self.get(uid,row[0])
+            if not ids:
+                raise UserError("Для этой тренировки пока нет вопросов.")
+            sid = secrets.token_hex(7)
             self.db.execute("INSERT INTO sessions(sid,uid,mode,target,ids) VALUES(?,?,?,?,?)", (sid,uid,mode,target,json.dumps(ids)))
-        return self.get(uid,sid)
+            return self.get(uid,sid)
 
     def ticket(self, uid, ticket):
         if ticket not in self.bank.tickets:
@@ -307,14 +315,17 @@ class Store:
         return self._open(uid,"practice",topic if topic is not None else "",ids[:20])
 
     def move(self, uid, sid, pos):
-        s=self.get(uid,sid)
-        if s.finished or type(pos) is not int or not 0 <= pos < len(s.ids):
-            raise UserError("Вопрос недоступен. Откройте актуальную попытку.")
-        with self.db: self.db.execute("UPDATE sessions SET pos=? WHERE sid=? AND uid=? AND NOT finished",(pos,sid,uid))
-        return self.get(uid,sid)
+        with self.db:
+            self._lock_session_write()
+            s=self.get(uid,sid)
+            if s.finished or type(pos) is not int or not 0 <= pos < len(s.ids):
+                raise UserError("Вопрос недоступен. Откройте актуальную попытку.")
+            self.db.execute("UPDATE sessions SET pos=? WHERE sid=? AND uid=? AND NOT finished",(pos,sid,uid))
+            return self.get(uid,sid)
 
     def answer(self, uid, sid, pos, choice):
         with self.db:
+            self._lock_session_write()
             s = self.get(uid,sid)
             if s.finished or type(pos) is not int or not 0 <= pos < len(s.ids) or pos != s.pos:
                 raise UserError("Эта карточка уже не активна.")
@@ -335,6 +346,7 @@ class Store:
 
     def finish(self,uid,sid):
         with self.db:
+            self._lock_session_write()
             s = self.get(uid,sid)
             if s.finished: return s
             missing = [str(i+1) for i,qid in enumerate(s.ids) if qid not in s.answers]
@@ -360,6 +372,12 @@ class Store:
 
 def esc(value):
     return html.escape(str(value), quote=False)
+
+
+def visible_units(markup):
+    """Conservative Telegram length after HTML entities/tags have been parsed."""
+    shown=html.unescape(re.sub(r"<[^>]*>", "", markup))
+    return len(shown.encode("utf-16-le"))//2
 
 
 def chunks(seq,n):
@@ -389,7 +407,7 @@ def api_reason(description):
 
 class TelegramError(Exception):
     def __init__(self,code,description,delay=None):
-        super().__init__(f"Telegram {code}: {description[:250]}")
+        super().__init__(f"Telegram {code}: {api_reason(description)}")
         self.code, self.description, self.delay = code, description, delay
 
 
@@ -417,17 +435,31 @@ class Telegram:
             out.write(photo); put(f"\r\n--{boundary}--\r\n")
             ctype=f"multipart/form-data; boundary={boundary}"; data=out.getvalue()
         req=urllib.request.Request(self.__base+method,data=data,headers={"Content-Type":ctype},method="POST")
+        status=0
         try:
             with urllib.request.urlopen(req,timeout=55) as resp:
-                d=json.loads(resp.read())
+                raw=resp.read()
         except urllib.error.HTTPError as ex:
-            try: d=json.loads(ex.read())
-            except (ValueError,TypeError): raise TelegramError(ex.code,"HTTP error") from None
-        except (urllib.error.URLError,TimeoutError,OSError) as ex:
-            # Never log a request URL: in Telegram it contains the token.
+            status=ex.code
+            try:
+                with ex: raw=ex.read()
+            except (OSError,http.client.HTTPException):
+                raise TelegramError(status,"HTTP error") from None
+        except (urllib.error.URLError,OSError,http.client.HTTPException) as ex:
+            # Never log a request URL, response body or partial bytes.
             raise ConnectionError("Telegram недоступен: " + type(ex).__name__) from None
-        if not d.get("ok"):
-            raise TelegramError(d.get("error_code",500),str(d.get("description","API error")),(d.get("parameters") or {}).get("retry_after"))
+        try: d=json.loads(raw)
+        except (ValueError,TypeError): d=None
+        if not isinstance(d,dict) or type(d.get("ok")) is not bool:
+            if status: raise TelegramError(status,"HTTP error")
+            raise ConnectionError("Telegram: ответ не подтверждён.")
+        if status or not d["ok"]:
+            code=d.get("error_code"); opts=d.get("parameters")
+            wait=opts.get("retry_after") if isinstance(opts,dict) else None
+            raise TelegramError(code if type(code) is int else (status or 500),
+                                str(d.get("description","API error")),wait if type(wait) is int and wait>0 else None)
+        if "result" not in d:
+            raise ConnectionError("Telegram: результат не подтверждён.")
         return d.get("result")
 
 
@@ -470,8 +502,7 @@ class App:
         base={"chat_id":uid,"reply_markup":markup}
 
         def text_target(text):
-            shown=html.unescape(re.sub(r"<[^>]*>", "", text))
-            if not fresh and old_kind in ("photo","banner") and len(shown.encode("utf-16-le"))//2<=1024:
+            if not fresh and old_kind in ("photo","banner") and visible_units(text)<=1024:
                 try:
                     return ("banner",text,self._menu_banner())
                 except (ImportError,OSError,ValueError):
@@ -497,6 +528,10 @@ class App:
         def send_new(target):
             # A network interruption can happen after Telegram already accepted a send.
             try: return display(target,False),False
+            except TelegramError as ex:
+                # A 5xx gateway response does not prove a send failed upstream.
+                if not 500<=ex.code<600: raise
+                raise DeliveryUnconfirmed("Новая панель не подтверждена Telegram.") from None
             except ConnectionError:
                 raise DeliveryUnconfirmed("Новая панель не подтверждена Telegram.") from None
 
@@ -649,7 +684,7 @@ class App:
             detail=f"Ваш ответ: {ans+1}. {esc(q['options'][ans])}\n<b>Верно: {q['correct']+1}. {esc(q['options'][q['correct']])}</b>\n\n{esc(q['explanation'])}"
             cap=head+"\n\n"+detail
             # The full explanation is always available, even when Telegram's 1024-character caption is too short.
-            if len(cap)>990: cap=head+f"\n\nВаш выбор: {ans+1} · верный ответ: {q['correct']+1}.\nПолное объяснение: кнопка ниже."
+            if visible_units(cap)>990: cap=head+f"\n\nВаш выбор: {ans+1} · верный ответ: {q['correct']+1}.\nПолное объяснение: кнопка ниже."
             rows=[[(lab,f"r:{sid}:{p}") for lab,p in [("‹ Ошибка",errs[j-1] if j else None),("Ошибка ›",errs[j+1] if j+1<len(errs) else None)] if p is not None],
                   [("Объяснение текстом",f"ex:{sid}:{i}")],[("К результату",f"report:{sid}"),("В меню","home")]]
             fallback=f"{head}\n\n{esc(q['question'])}\n{opttext}\n\n{detail}"
@@ -681,7 +716,7 @@ class App:
                     original.thumbnail((1800,1800))
                     mem=io.BytesIO(); original.save(mem,format="PNG"); photo=mem.getvalue()
             except (OSError,ValueError,ImportError): pass
-            if photo: cap=fallback if len(fallback)<=990 else head+"\n\nОткройте текст вопроса ниже."
+            if photo: cap=fallback if visible_units(fallback)<=990 else head+"\n\nОткройте текст вопроса ниже."
         if q.get("image") and not photo:
             fallback += "\n\n<i>Схема недоступна. Отложите этот вопрос и сообщите администратору.</i>"
         elif q.get("image"):
@@ -692,7 +727,7 @@ class App:
     @staticmethod
     def safe_fallback(text):
         # The complete question/explanation for nonstandard long banks can be read in paginated text.
-        return text if len(text)<=3900 else "<b>Длинная карточка</b>\nОткройте текст вопроса или объяснение кнопкой ниже."
+        return text if visible_units(text)<=3900 else "<b>Длинная карточка</b>\nОткройте текст вопроса или объяснение кнопкой ниже."
 
     def longtext(self,uid,s,i,review,page=0):
         if not 0<=i<len(s.ids): raise UserError("Вопрос не найден.")
@@ -858,8 +893,19 @@ def preflight(bank):
 
 def poll(api,store):
     app=App(api,store)
-    me=api.call("getMe",{})
-    hook=api.call("getWebhookInfo",{})
+    def read_startup(method):
+        # Both checks are read-only: a temporary outage must not kill the worker.
+        backoff=1
+        while True:
+            try: return api.call(method,{})
+            except TelegramError as ex:
+                if ex.code!=429 and not 500<=ex.code<600: raise
+                wait=max(1,int(ex.delay or backoff))
+            except ConnectionError: wait=backoff
+            logging.warning("Telegram: повтор стартовой проверки %s через %d с.",method,wait)
+            time.sleep(wait); backoff=min(30,2*backoff)
+    me=read_startup("getMe")
+    hook=read_startup("getWebhookInfo")
     if hook.get("url"):
         raise ValueError("Для этого токена уже задан webhook. Используйте отдельного бота или отключите webhook самостоятельно.")
     logging.info("Long polling включён для @%s",me.get("username","?"))
@@ -897,7 +943,9 @@ def main(argv=None):
     try:
         a.bank=ROOT/"pdd_content"/"demo_questions.json" if a.demo else a.bank or ROOT/"pdd_content"/"questions.json"
         if not a.bank.is_file():
-            raise ValueError(f"Файл банка не установлен: {a.bank.name}. Установите разрешённый комплект командой python tools/import_bank.py ПАПКА_КОМПЛЕКТА . Для ознакомления: python bot.py --demo. Подробности: pdd_content/IMPORT.md.")
+            if a.demo:
+                raise ValueError("Авторский демобанк не входит в эту сборку с официальными билетами. Запустите python bot.py без --demo.")
+            raise ValueError(f"Файл банка не установлен: {a.bank.name}. Восстановите папку pdd_content из поставки или установите комплект: python tools/import_bank.py ПАПКА_КОМПЛЕКТА. Подробности: pdd_content/IMPORT.md.")
         bank=Bank.load(a.bank,strict=not a.demo,root=ROOT)
         bank.demo=a.demo
         if not a.demo and not any(q["image"] for q in bank.by_id.values()):
