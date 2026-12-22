@@ -366,6 +366,27 @@ def chunks(seq,n):
     return [seq[i:i+n] for i in range(0,len(seq),n)]
 
 
+class DeliveryUnconfirmed(ConnectionError):
+    """The API may have sent a new panel; replay could duplicate it."""
+
+
+# Use fixed diagnostic categories only. Descriptions can echo Telegram data.
+def api_reason(description):
+    value=description.lower()
+    for category,parts in (
+        ("panel-uneditable",("message to edit not found","message can't be edited","message cannot be edited",
+                              "message_id_invalid","message id is invalid","message identifier is not specified",
+                              "there is no text in the message to edit","there is no caption in the message to edit")),
+        ("unchanged",("message is not modified",)),
+        ("markup-invalid",("can't parse entities","button_data_invalid","reply markup","inline keyboard")),
+        ("size-limit",("too long","too big","too large")),
+        ("media-invalid",("wrong file","invalid file","image_process_failed","photo_invalid_dimensions")),
+        ("inaccessible-chat",("chat not found","bot was blocked","user is deactivated","bot can't initiate")),
+    ):
+        if any(part in value for part in parts): return category
+    return "unspecified"
+
+
 class TelegramError(Exception):
     def __init__(self,code,description,delay=None):
         super().__init__(f"Telegram {code}: {description[:250]}")
@@ -436,10 +457,12 @@ class App:
                 im.close()
         return self._banner_bytes
 
-    def _render(self,uid,body,rows,*,photo=None,fallback=None):
+    def _render(self,uid,body,rows,*,photo=None,fallback=None,fresh=False):
         """Maintain one bot-owned message. Change its id only on a confirmed replacement."""
         prev=self.store.panel(uid)
-        old_id=int(prev["mid"]) if prev and prev["mid"] else 0
+        # Only a Telegram-confirmed integer from panel storage can be edited/deleted.
+        cached=prev["mid"] if prev else None
+        old_id=cached if type(cached) is int and cached>0 else 0
         old_kind=prev["kind"] if old_id else None
         nonce=secrets.token_hex(4)
         markup={"inline_keyboard":[[{"text":str(label),"callback_data":nonce+":"+action}
@@ -448,7 +471,7 @@ class App:
 
         def text_target(text):
             shown=html.unescape(re.sub(r"<[^>]*>", "", text))
-            if old_kind in ("photo","banner") and len(shown.encode("utf-16-le"))//2<=1024:
+            if not fresh and old_kind in ("photo","banner") and len(shown.encode("utf-16-le"))//2<=1024:
                 try:
                     return ("banner",text,self._menu_banner())
                 except (ImportError,OSError,ValueError):
@@ -471,17 +494,23 @@ class App:
             pa.update(caption=text,parse_mode="HTML")
             return self.api.call("sendPhoto",pa,photo=data)
 
+        def send_new(target):
+            # A network interruption can happen after Telegram already accepted a send.
+            try: return display(target,False),False
+            except ConnectionError:
+                raise DeliveryUnconfirmed("Новая панель не подтверждена Telegram.") from None
+
         def deliver(target):
-            # Telegram can add media to a text message but can't remove media to make it text.
-            edit=bool(old_id and not (target[0]=="text" and old_kind!="text"))
+            # Explicit commands should answer below the command; buttons edit in place.
+            edit=bool(not fresh and old_id and not (target[0]=="text" and old_kind!="text"))
+            if not edit: return send_new(target)
             try:
                 return display(target,edit),edit
             except TelegramError as ex:
-                missing=any(k in ex.description.lower() for k in
-                            ("message to edit", "can't be edited","cannot be edited","message_id_invalid"))
-                if not edit or ex.code!=400 or not missing:
-                    raise
-                return display(target,False),False
+                reason=api_reason(ex.description)
+                if ex.code!=400 or reason!="panel-uneditable": raise
+                logging.info("Telegram 400 · panel-uneditable: создаётся новая панель.")
+                return send_new(target)
 
         target=("photo",body,photo) if photo is not None else text_target(body)
         try:
@@ -502,7 +531,7 @@ class App:
         mid=(result.get("message_id") if isinstance(result,dict) else None)
         if edited and not mid: mid=old_id
         if type(mid) is not int or mid<=0:
-            raise ConnectionError("Telegram не подтвердил номер панели.")
+            raise DeliveryUnconfirmed("Telegram не подтвердил номер панели.")
         self.store.save_panel(uid,nonce,mid,target[0])
         if not edited and old_id and old_id!=mid:
             # Never delete a user's command, or clean up before the new panel is acknowledged.
@@ -510,16 +539,16 @@ class App:
             except (TelegramError,ConnectionError):
                 logging.info("Старая панель осталась в чате; кнопки уже неактивны.")
 
-    def home(self,uid):
+    def home(self,uid,*,fresh=False):
         text=("<b>🚦 ПДД / Практика</b>\n\n"
               "Решай билеты в своём темпе. Прогресс сохранится.\n"
               "После финиша разбери ошибки и потренируй сложные темы.\n\n"
               "<i>Источник билетов: /source</i>")
         if self.bank.demo:
             text="<b>ДЕМО · 1 авторский билет</b>\nНе экзаменационные вопросы.\n\n"+text
-        self._render(uid,text,[[("🎫 "+TICKETS,"tickets")],[("🎯 "+WEAK,"weak:0"),("👤 Профиль","profile")]])
+        self._render(uid,text,[[("🎫 "+TICKETS,"tickets")],[("🎯 "+WEAK,"weak:0"),("👤 Профиль","profile")]],fresh=fresh)
 
-    def profile(self,uid):
+    def profile(self,uid,*,fresh=False):
         p=self.store.profile(uid)
         lines=["<b>👤 Твой профиль</b>","",
                f"🎫 <b>Билеты:</b> {p['tickets_unique']} из {len(self.bank.tickets)} разных",
@@ -537,7 +566,7 @@ class App:
                 lines.append(f"• {esc(topic)}: {100*correct/n:.0f}% ({correct}/{n})")
             if not p[key]: lines.append("Пока нет" if p['total_answers'] else "Пока нет ответов")
         lines+=["","<i>Для оценки темы: от 5 ответов на 3 разных вопроса.</i>"]
-        self._render(uid,"\n".join(lines),[[("🎫 Билеты","tickets"),("🎯 Ошибки","weak:0")],[("‹ В меню","home")]])
+        self._render(uid,"\n".join(lines),[[("🎫 Билеты","tickets"),("🎯 Ошибки","weak:0")],[("‹ В меню","home")]],fresh=fresh)
 
     # Match the Telegram-authenticated sender's numeric id, not a username, forwarded
     # origin, callback arguments or nickname. The allowlisted id need not appear in source.
@@ -547,7 +576,7 @@ class App:
         return (type(uid) is int and uid > 0 and
                 hashlib.sha256(str(uid).encode("ascii")).hexdigest() == self._USERS_ADMIN_DIGEST)
 
-    def users(self,uid):
+    def users(self,uid,*,fresh=False):
         if not self._users_allowed(uid): raise UserError("Недоступно.")
         self.store.touch_user(uid)
         d=self.store.users_stats()
@@ -566,9 +595,9 @@ class App:
               "7 дней включают сегодня.</i>")
         if d['tracked_users'] < d['users_total']:
             text+=f"\n<i>Заходили после обновления: {d['tracked_users']} из {d['users_total']}.</i>"
-        self._render(uid,text,[[("🔄 Обновить","users:refresh"),("‹ Меню","users:home")]])
+        self._render(uid,text,[[("🔄 Обновить","users:refresh"),("‹ Меню","users:home")]],fresh=fresh)
 
-    def source(self,uid):
+    def source(self,uid,*,fresh=False):
         paths=[self.bank.root/"pdd_content"/("demo_metadata.json" if self.bank.demo else "metadata.json")]
         for q in (() if self.bank.demo else self.bank.by_id.values()):
             img=q.get("image")
@@ -588,15 +617,15 @@ class App:
         self._render(uid,"<b>О банке вопросов</b>\n\n"+f"Источник: {esc(str(pub)[:390])}\n"
                      +f"Редакция: {esc(str(edition)[:260])}\nБилетов: {len(self.bank.tickets)} · вопросов: {len(self.bank.by_id)}.\n"
                      +"\nЭто самостоятельный учебный тренажёр, не сервис Дрома или Госавтоинспекции. "
-                     +"Актуальность редакции для экзамена сверяйте с Госавтоинспекцией.", [[("В меню","home")]])
+                     +"Актуальность редакции для экзамена сверяйте с Госавтоинспекцией.", [[("В меню","home")]],fresh=fresh)
 
-    def tickets(self,uid):
+    def tickets(self,uid,*,fresh=False):
         pairs=[(str(t),f"t:{t}") for t in self.bank.tickets]
         head="Авторский учебный билет · демо" if self.bank.demo else "Билеты"
         rows=chunks(pairs,5)
         last=self.store.db.execute("SELECT sid FROM events WHERE uid=? ORDER BY seq DESC LIMIT 1",(uid,)).fetchone()
         if last: rows.append([("Последний разбор",f"report:{last[0]}")])
-        self._render(uid,f"<b>🎫 {head}</b>\n\nВыбери номер. Начатый билет откроется на сохранённом вопросе.",rows+[[("В меню","home")]])
+        self._render(uid,f"<b>🎫 {head}</b>\n\nВыбери номер. Начатый билет откроется на сохранённом вопросе.",rows+[[("В меню","home")]],fresh=fresh)
 
     def title(self,s):
         prefix="Демо · " if self.bank.demo else ""
@@ -699,10 +728,10 @@ class App:
         rows.extend([[(WEAK,"weak:0")],[("В меню","home")]])
         self._render(uid,f"<b>{esc(self.title(s))} · результат</b>\n\nВерно: {len(s.ids)-len(errs)} из {len(s.ids)}. Неверно: {len(errs)}.\n\n{desc}",rows)
 
-    def weak(self,uid,page=0):
+    def weak(self,uid,page=0,*,fresh=False):
         stats=self.store.topic_stats(uid)
         if not stats:
-            return self._render(uid,"<b>🎯 Работа над ошибками</b>\n\nПока нет ошибок. Заверши билет, чтобы увидеть разбор.",[[(TICKETS,"tickets")],[("В меню","home")]])
+            return self._render(uid,"<b>🎯 Работа над ошибками</b>\n\nПока нет ошибок. Заверши билет, чтобы увидеть разбор.",[[(TICKETS,"tickets")],[("В меню","home")]],fresh=fresh)
         pages=chunks(stats,7)
         if not 0<=page<len(pages): raise UserError("Страница не найдена.")
         lines=["<b>🎯 Работа над ошибками</b>","","Ошибки / ответы по теме:"]
@@ -721,7 +750,7 @@ class App:
         if page: nav.append(("‹ Темы",f"weak:{page-1}"))
         if page+1<len(pages): nav.append(("Темы ›",f"weak:{page+1}"))
         rows.extend([nav,[("Повторить ошибки по всем темам","drill")],[("В меню","home")]])
-        self._render(uid,"\n".join(lines),rows)
+        self._render(uid,"\n".join(lines),rows,fresh=fresh)
 
     def dispatch(self,uid,action):
         p=action.split(":")
@@ -799,12 +828,14 @@ class App:
         if command=="/users":
             if not self._users_allowed(uid) or any(k in msg for k in
                     ("forward_origin","forward_date","forward_from","forward_from_chat","sender_chat")): return
-            return self.users(uid)
+            return self.users(uid,fresh=True)
         self.store.touch_user(uid)
-        if text.split("@",1)[0].split(" ",1)[0] == "/source": return self.source(uid)
-        if text.split("@",1)[0] in ("/profile","Профиль"): return self.profile(uid)
-        if text in ("/tickets",TICKETS): return self.tickets(uid)
-        if text in ("/mistakes",WEAK): return self.weak(uid)
+        commands={"/start":self.home,"/profile":self.profile,"/tickets":self.tickets,
+                  "/mistakes":self.weak,"/source":self.source}
+        if command in commands: return commands[command](uid,fresh=True)
+        if text=="Профиль": return self.profile(uid)
+        if text==TICKETS: return self.tickets(uid)
+        if text==WEAK: return self.weak(uid)
         return self.home(uid)
 
 
@@ -839,9 +870,12 @@ def poll(api,store):
             updates=api.call("getUpdates",{"offset":offset,"timeout":25,"allowed_updates":["message","callback_query"]}) or []
             for u in updates:
                 try: app.handle(u)
+                except DeliveryUnconfirmed:
+                    # Do not replay a possibly delivered send. A new /start recovers a usable panel.
+                    logging.warning("Telegram: доставка новой панели не подтверждена; автоповтор отключён.")
                 except TelegramError as ex:
                     if ex.code not in (400,403): raise
-                    logging.warning("Не доставлено обновление %s: API %s",u.get("update_id"),ex.code)
+                    logging.warning("Telegram %s · %s: обновление не доставлено.",ex.code,api_reason(ex.description))
                 offset=int(u["update_id"])+1
             backoff=1
         except TelegramError as ex:
