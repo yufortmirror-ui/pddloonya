@@ -329,10 +329,10 @@ class App:
         self._render(uid,text,[[(TICKETS,"tickets")],[(WEAK,"weak:0")]],force=force)
 
     def source(self,uid):
-        paths=[self.bank.root/"data"/("demo_metadata.json" if self.bank.demo else "metadata.json")]
+        paths=[self.bank.root/"pdd_content"/("demo_metadata.json" if self.bank.demo else "metadata.json")]
         for q in (() if self.bank.demo else self.bank.by_id.values()):
             img=q.get("image")
-            if img and re.match(r"^data/banks/[a-zA-Z0-9_-]+/images/",img):
+            if img and re.match(r"^pdd_content/banks/[a-zA-Z0-9_-]+/images/",img):
                 paths.insert(0,(self.bank.root/img).parent.parent/"metadata.json")
                 break
         meta={}
@@ -604,9 +604,9 @@ def main(argv=None):
     a=parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO,format="%(levelname)s: %(message)s")
     try:
-        a.bank=ROOT/"data"/"demo_questions.json" if a.demo else a.bank or ROOT/"data"/"questions.json"
+        a.bank=ROOT/"pdd_content"/"demo_questions.json" if a.demo else a.bank or ROOT/"pdd_content"/"questions.json"
         if not a.bank.is_file():
-            raise ValueError(f"Файл банка не установлен: {a.bank.name}. Установите разрешённый комплект командой python tools/import_bank.py ПАПКА_КОМПЛЕКТА . Для ознакомления: python bot.py --demo. Подробности: data/IMPORT.md.")
+            raise ValueError(f"Файл банка не установлен: {a.bank.name}. Установите разрешённый комплект командой python tools/import_bank.py ПАПКА_КОМПЛЕКТА . Для ознакомления: python bot.py --demo. Подробности: pdd_content/IMPORT.md.")
         bank=Bank.load(a.bank,strict=not a.demo,root=ROOT)
         bank.demo=a.demo
         if not a.demo and not any(q["image"] for q in bank.by_id.values()):
