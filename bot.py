@@ -583,7 +583,16 @@ class App:
               "Всё в Telegram. <i>Источник: /source</i>")
         if self.bank.demo:
             text="<b>ДЕМО · 1 авторский билет</b>\nНе экзаменационные вопросы.\n\n"+text
-        self._render(uid,text,[[("🎫 "+TICKETS,"tickets")],[("🎯 "+WEAK,"weak:0"),("👤 Профиль","profile")]],fresh=fresh)
+        self._render(uid,text,[[("🎫 "+TICKETS,"tickets")],[("🎯 "+WEAK,"weak:0"),("👤 Профиль","profile")],
+                               [("Почему именно мы?","why")]],fresh=fresh)
+
+    def why(self,uid):
+        text=("<b>Почему именно мы?</b>\n\n"
+              "В Дром ПДД тоже есть работа над ошибками. Здесь главное — понять, <b>что повторить дальше</b>.\n\n"
+              "🎯 Путаешь очерёдность на перекрёстках? Бот покажет, как часто ты ошибаешься в этой теме. Выбери её и решай только такие вопросы.\n\n"
+              "📊 В профиле видно, какие темы уже даются легко, а где точность пока проседает. Там же видно, сколько билетов ты закончил и сколько дней подряд их решаешь.\n\n"
+              "Чистые карточки, крупные схемы и минимум кнопок. Всё в одном сообщении: листаешь билет, а не переписку.")
+        self._render(uid,text,[[("🎯 Мои ошибки","weak:0")],[("‹ В меню","home")]])
 
     def profile(self,uid,*,fresh=False):
         p=self.store.profile(uid)
@@ -797,6 +806,7 @@ class App:
             if p==["users","refresh"]: return self.users(uid)
             if p==["users","home"]: return self.home(uid)
             raise UserError("Недоступно.")
+        if p==["why"]: return self.why(uid)
         if cmd=="home": return self.home(uid)
         if cmd=="profile": return self.profile(uid)
         if cmd=="tickets": return self.tickets(uid)
