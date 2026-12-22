@@ -175,7 +175,7 @@ def install(package:Path, output:Path, check=False):
                 p = contained(base,ref)
                 if p not in filemap:
                     filemap[p] = materialize(p,images)
-                row['image'] = f'data/banks/{marker}/images/{filemap[p]}'
+                row['image'] = f'pdd_content/banks/{marker}/images/{filemap[p]}'
             row['source'] = source
         rows.sort(key=lambda r:(r['ticket'],r['number']))
         (bank/'RIGHTS.txt').write_text(licensefile.read_text('utf-8-sig'),'utf8')
@@ -189,8 +189,8 @@ def install(package:Path, output:Path, check=False):
         if not check:
             output.mkdir(parents=True,exist_ok=True)
             bankdir = output/'banks'; bankdir.mkdir(exist_ok=True)
-            if output.name != 'data':
-                fail('Каталог назначения должен называться data.')
+            if output.name != 'pdd_content':
+                fail('Каталог назначения должен называться pdd_content.')
             os.replace(bank,bankdir/marker)
             # Update active questions only after all assets and provenance have been committed.
             os.replace(normalized,output/'questions.json')
@@ -201,7 +201,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('package',type=Path,help='каталог с manifest.json и разрешёнными материалами')
     parser.add_argument('--check',action='store_true',help='только провести полную проверку')
-    parser.add_argument('--out',type=Path,default=ROOT/'data')
+    parser.add_argument('--out',type=Path,default=ROOT/'pdd_content')
     args=parser.parse_args()
     try:
         m=install(args.package,args.out,args.check)

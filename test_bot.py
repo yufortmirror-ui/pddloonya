@@ -17,7 +17,7 @@ from unittest.mock import patch
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent
-BANK_FILE = ROOT / "data" / "questions.json"
+BANK_FILE = ROOT / "pdd_content" / "questions.json"
 
 
 def rows_fixture():
@@ -469,7 +469,7 @@ class AuthorDemo(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import bot
-        cls.path=ROOT/"data"/"demo_questions.json"
+        cls.path=ROOT/"pdd_content"/"demo_questions.json"
         if not cls.path.is_file():
             raise unittest.SkipTest("Отдельный авторский демо-билет отсутствует.")
         cls.bank=bot.Bank.load(cls.path,strict=False,root=ROOT)

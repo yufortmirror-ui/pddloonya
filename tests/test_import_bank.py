@@ -19,7 +19,7 @@ class ImportBankTests(unittest.TestCase):
         self.rows=[dict(ticket=t,number=n,question=f'Fixture {t}.{n}',options=['left','right'],correct=0,topics=['test'],explanation='Synthetic test only',image=None) for t in range(1,41) for n in range(1,21)]
         self.rows[0]['image']='p.png'
         Image.new('RGB',(22,20),'white').save(self.pkg/'p.png')
-        self.out=self.root/'data'
+        self.out=self.root/'pdd_content'
 
     def write(self):
         (self.pkg/'q.json').write_text(json.dumps(self.rows))
