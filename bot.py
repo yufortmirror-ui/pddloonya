@@ -1,0 +1,638 @@
+"""Личный Telegram-тренажёр. Запуск: BOT_TOKEN=… python bot.py. Данные не отправляются третьим лицам, кроме Telegram."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import io
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent
+TICKETS = "Решать билеты"
+WEAK = "Работа над ошибками"
+
+
+class UserError(ValueError):
+    """Безопасное пояснение, которое можно показать пользователю."""
+
+
+class Bank:
+    def __init__(self, rows: list[dict], strict: bool = True, root: Path | None = None):
+        self.root = Path(root or ROOT).resolve()
+        self.demo = False
+        self.by_id: dict[str, dict] = {}
+        self.tickets: dict[int, list[str]] = {}
+        topics = set()
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("Банк должен быть непустым массивом вопросов.")
+        for ix, q in enumerate(rows):
+            try:
+                if not isinstance(q, dict):
+                    raise ValueError("ожидается объект")
+                t, n, opts, key = q["ticket"], q["number"], q["options"], q["correct"]
+                if not (type(t) is int and type(n) is int and 1 <= t <= 40 and 1 <= n <= 20):
+                    raise ValueError("неверный номер билета/вопроса")
+                qid = f"t{t:02}q{n:02}"
+                if q.get("id") != qid or qid in self.by_id:
+                    raise ValueError(f"{qid}: неверный или повторный id")
+                for k in ("question", "explanation", "source"):
+                    if not isinstance(q.get(k), str) or not q[k].strip():
+                        raise ValueError(f"{qid}: пустое поле {k}")
+                if not isinstance(opts, list) or not 2 <= len(opts) <= 10 or not all(isinstance(s, str) and s.strip() for s in opts):
+                    raise ValueError(f"{qid}: требуется от 2 до 10 непустых вариантов")
+                if type(key) is not int or not 0 <= key < len(opts):
+                    raise ValueError(f"{qid}: ответ вне диапазона")
+                ts = q.get("topics")
+                if not isinstance(ts, list) or not ts or not all(isinstance(z,str) and z.strip() == z and z for z in ts) or len(set(ts)) != len(ts):
+                    raise ValueError(f"{qid}: пустые / повторные темы")
+                img = q["image"]
+                if img is not None:
+                    if not isinstance(img,str) or not img.strip() or Path(img).is_absolute() or "\\" in img:
+                        raise ValueError(f"{qid}: нужен относительный путь к рисунку")
+                    path = (self.root / img).resolve()
+                    if not path.is_relative_to(self.root) or not path.is_file() or path.stat().st_size == 0:
+                        raise ValueError(f"{qid}: нет рисунка {img} или путь вне папки проекта")
+                self.by_id[qid] = q
+                self.tickets.setdefault(t, []).append(qid)
+                topics.update(ts)
+            except (KeyError, TypeError, ValueError) as err:
+                raise ValueError(f"Вопрос в строке {ix + 1}: {err}") from err
+        if strict and (len(self.by_id) != 800 or len(self.tickets) != 40 or any(len(ids) != 20 for ids in self.tickets.values())):
+            raise ValueError(f"Неполный банк: {len(self.by_id)} вопросов, {len(self.tickets)} билетов; требуется ровно 40 × 20.")
+        self.tickets = {t: sorted(ids) for t, ids in sorted(self.tickets.items())}
+        self.topics = tuple(sorted(topics))
+        # A re-import can change the asset directory without changing the meanings.
+        # Fingerprint actual diagram bytes, not a random bundle path; hash repeated assets just once.
+        image_hashes={}
+        for q in self.by_id.values():
+            rel=q["image"]
+            if rel and rel not in image_hashes:
+                digest=hashlib.sha256()
+                with (self.root/rel).open("rb") as stream:
+                    for part in iter(lambda: stream.read(1024*1024),b""): digest.update(part)
+                image_hashes[rel]=digest.hexdigest()
+        core = {k:[v['question'],v['options'],v['correct'],sorted(v['topics']),image_hashes.get(v['image'])] for k,v in sorted(self.by_id.items())}
+        self.digest = hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    @classmethod
+    def load(cls, path, strict=True, root=None):
+        return cls(json.loads(Path(path).read_text(encoding="utf-8-sig")), strict=strict, root=root)
+
+
+@dataclass
+class Session:
+    sid: str
+    uid: int
+    mode: str
+    target: str
+    ids: list[str]
+    pos: int
+    answers: dict[str,int]
+    finished: bool
+
+
+class Store:
+    def __init__(self, path, bank: Bank):
+        self.bank = bank
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sessions(
+            sid TEXT PRIMARY KEY,uid INTEGER NOT NULL,mode TEXT NOT NULL,target TEXT NOT NULL,
+            ids TEXT NOT NULL,pos INTEGER NOT NULL DEFAULT 0,answers TEXT NOT NULL DEFAULT '{}',finished INTEGER NOT NULL DEFAULT 0);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_open ON sessions(uid,mode,target) WHERE finished=0;
+        CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,uid INTEGER NOT NULL,sid TEXT NOT NULL,qid TEXT NOT NULL,
+            correct INTEGER NOT NULL, UNIQUE(sid,qid));
+        CREATE INDEX IF NOT EXISTS events_uid_qid ON events(uid,qid);
+        CREATE TABLE IF NOT EXISTS panels(uid INTEGER PRIMARY KEY, nonce TEXT NOT NULL, mid INTEGER NOT NULL, kind TEXT NOT NULL);
+        """)
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO meta VALUES('bank',?)", (bank.digest,))
+        if self.db.execute("SELECT v FROM meta WHERE k='bank'").fetchone()[0] != bank.digest:
+            raise ValueError("Содержание банка изменилось. Сохраните имеющуюся БД и задайте новый DB_PATH, чтобы не перепутать старые ответы.")
+    def get(self, uid, sid):
+        row = self.db.execute("SELECT * FROM sessions WHERE uid=? AND sid=?", (uid,sid)).fetchone()
+        if row is None:
+            raise UserError("Эта попытка недоступна.")
+        return Session(row["sid"],row["uid"],row["mode"],row["target"],json.loads(row["ids"]),row["pos"],json.loads(row["answers"]),bool(row["finished"]))
+
+    def _open(self, uid, mode, target, ids):
+        row = self.db.execute("SELECT sid FROM sessions WHERE uid=? AND mode=? AND target=? AND NOT finished", (uid,mode,target)).fetchone()
+        if row:
+            return self.get(uid,row[0])
+        if not ids:
+            raise UserError("Для этой тренировки пока нет вопросов.")
+        sid = secrets.token_hex(7)
+        with self.db:
+            self.db.execute("INSERT INTO sessions(sid,uid,mode,target,ids) VALUES(?,?,?,?,?)", (sid,uid,mode,target,json.dumps(ids)))
+        return self.get(uid,sid)
+
+    def ticket(self, uid, ticket):
+        if ticket not in self.bank.tickets:
+            raise UserError("Билет не найден.")
+        return self._open(uid,"ticket",str(ticket),self.bank.tickets[ticket])
+
+    def question_stats(self, uid):
+        """{id: (ошибок, попыток, ошибся в последний раз)}. Только завершённые сессии."""
+        rows = self.db.execute("""WITH c AS (SELECT qid,COUNT(*) n,SUM(1-correct) w,MAX(seq) last
+          FROM events WHERE uid=? GROUP BY qid) SELECT c.qid,w,n,e.correct FROM c JOIN events e ON e.seq=c.last""",(uid,))
+        return {r[0]:(r[1],r[2],not bool(r[3])) for r in rows}
+
+    def topic_stats(self, uid):
+        sums = {}
+        for qid, (wrong,n,_) in self.question_stats(uid).items():
+            for topic in self.bank.by_id[qid]["topics"]:
+                a = sums.setdefault(topic, [0,0]); a[0] += wrong; a[1] += n
+        return sorted(((t,w,n) for t,(w,n) in sums.items() if w),key=lambda x:(-x[1]/x[2],-x[1],x[0]))
+
+    def practice(self, uid, topic=None):
+        if topic is not None and topic not in self.bank.topics:
+            raise UserError("Тема не найдена.")
+        stats = self.question_stats(uid)
+        pool = [qid for qid,q in self.bank.by_id.items() if
+            (topic in q["topics"] if topic is not None else stats.get(qid,(0,0,False))[0] > 0)]
+        def rank(qid):
+            wrong,n,latest = stats.get(qid,(0,0,False))
+            # Сначала нерешённые ошибки, затем частые; для остальных — наименее изученные.
+            return (-int(latest), -wrong/max(1,n), -wrong, n, qid)
+        ids = sorted(pool, key=rank)
+        return self._open(uid,"practice",topic if topic is not None else "",ids[:20])
+
+    def move(self, uid, sid, pos):
+        s=self.get(uid,sid)
+        if s.finished or type(pos) is not int or not 0 <= pos < len(s.ids):
+            raise UserError("Вопрос недоступен. Откройте актуальную попытку.")
+        with self.db: self.db.execute("UPDATE sessions SET pos=? WHERE sid=? AND uid=? AND NOT finished",(pos,sid,uid))
+        return self.get(uid,sid)
+
+    def answer(self, uid, sid, pos, choice):
+        with self.db:
+            s = self.get(uid,sid)
+            if s.finished or type(pos) is not int or not 0 <= pos < len(s.ids) or pos != s.pos:
+                raise UserError("Эта карточка уже не активна.")
+            q = self.bank.by_id[s.ids[pos]]
+            if type(choice) is not int or not 0 <= choice < len(q["options"]):
+                raise UserError("Нет такого варианта.")
+            s.answers[s.ids[pos]] = choice
+            self.db.execute("UPDATE sessions SET answers=? WHERE sid=? AND uid=? AND NOT finished", (json.dumps(s.answers),sid,uid))
+        return self.get(uid,sid)
+
+    @staticmethod
+    def next_gap(s):
+        return next(((s.pos+i)%len(s.ids) for i in range(1,len(s.ids)+1) if s.ids[(s.pos+i)%len(s.ids)] not in s.answers),None)
+
+    def wrong(self, s):
+        if not s.finished: raise UserError("Разбор откроется после завершения.")
+        return [i for i,qid in enumerate(s.ids) if s.answers[qid] != self.bank.by_id[qid]["correct"]]
+
+    def finish(self,uid,sid):
+        with self.db:
+            s = self.get(uid,sid)
+            if s.finished: return s
+            missing = [str(i+1) for i,qid in enumerate(s.ids) if qid not in s.answers]
+            if missing:
+                raise UserError("Остались вопросы: " + ", ".join(missing) + ". Ответьте на каждый.")
+            self.db.execute("UPDATE sessions SET finished=1 WHERE uid=? AND sid=?",(uid,sid))
+            self.db.executemany("INSERT INTO events(uid,sid,qid,correct) VALUES(?,?,?,?)",[(uid,sid,qid,int(s.answers[qid]==self.bank.by_id[qid]["correct"])) for qid in s.ids])
+        return self.get(uid,sid)
+
+    def latest_finished(self,uid,ticket):
+        r=self.db.execute("SELECT sid FROM sessions WHERE uid=? AND mode='ticket' AND target=? AND finished ORDER BY rowid DESC LIMIT 1",(uid,str(ticket))).fetchone()
+        return r[0] if r else None
+
+    def panel(self,uid):
+        return self.db.execute("SELECT nonce,mid,kind FROM panels WHERE uid=?",(uid,)).fetchone()
+
+    def save_panel(self,uid,nonce,mid,kind):
+        with self.db: self.db.execute("INSERT OR REPLACE INTO panels VALUES(?,?,?,?)",(uid,nonce,mid,kind))
+
+
+def esc(value):
+    return html.escape(str(value), quote=False)
+
+
+def chunks(seq,n):
+    return [seq[i:i+n] for i in range(0,len(seq),n)]
+
+
+class TelegramError(Exception):
+    def __init__(self,code,description,delay=None):
+        super().__init__(f"Telegram {code}: {description[:250]}")
+        self.code, self.description, self.delay = code, description, delay
+
+
+class Telegram:
+    def __init__(self,token):
+        if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+",token):
+            raise ValueError("Нужен новый токен от @BotFather в переменной BOT_TOKEN.")
+        self.__base = f"https://api.telegram.org/bot{token}/"
+
+    def call(self,method,params=None,photo=None):
+        params = dict(params or {})
+        if photo is None:
+            data=json.dumps(params,ensure_ascii=False).encode()
+            ctype="application/json"
+        else:
+            boundary="pdd"+secrets.token_hex(18)
+            out=io.BytesIO()
+            def put(s): out.write(s.encode("utf-8"))
+            for k,v in params.items():
+                put(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n')
+                put(v if isinstance(v,str) else json.dumps(v,ensure_ascii=False))
+                put("\r\n")
+            field = "photo" if method == "sendPhoto" else "picture"
+            put(f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="card.png"\r\nContent-Type: image/png\r\n\r\n')
+            out.write(photo); put(f"\r\n--{boundary}--\r\n")
+            ctype=f"multipart/form-data; boundary={boundary}"; data=out.getvalue()
+        req=urllib.request.Request(self.__base+method,data=data,headers={"Content-Type":ctype},method="POST")
+        try:
+            with urllib.request.urlopen(req,timeout=55) as resp:
+                d=json.loads(resp.read())
+        except urllib.error.HTTPError as ex:
+            try: d=json.loads(ex.read())
+            except (ValueError,TypeError): raise TelegramError(ex.code,"HTTP error") from None
+        except (urllib.error.URLError,TimeoutError,OSError) as ex:
+            # Never log a request URL: in Telegram it contains the token.
+            raise ConnectionError("Telegram недоступен: " + type(ex).__name__) from None
+        if not d.get("ok"):
+            raise TelegramError(d.get("error_code",500),str(d.get("description","API error")),(d.get("parameters") or {}).get("retry_after"))
+        return d.get("result")
+
+
+class App:
+    def __init__(self,api,store):
+        self.api,self.store,self.bank = api,store,store.bank
+
+    def _render(self,uid,body,rows,*,photo=None,force=False,fallback=None):
+        nonce = secrets.token_hex(4)
+        markup={"inline_keyboard":[[{"text":str(label),"callback_data":nonce+":"+action} for label,action in row] for row in rows if row]}
+        prev=self.store.panel(uid)
+        kind="photo" if photo else "text"
+        # Edit a photo in place, or replace a text panel. Telegram cannot turn a photo into a text bubble.
+        edit=bool(not force and prev and prev["kind"]==kind and prev["mid"]>0)
+        base={"chat_id":uid,"reply_markup":markup}
+        if edit: base["message_id"]=prev["mid"]
+        def issue(editing):
+            pa=dict(base)
+            if editing: pa["message_id"]=prev["mid"]
+            else: pa.pop("message_id",None)
+            if photo:
+                if editing:
+                    pa["media"]={"type":"photo","media":"attach://picture","caption":body,"parse_mode":"HTML"}
+                    return self.api.call("editMessageMedia",pa,photo=photo)
+                pa.update(caption=body,parse_mode="HTML")
+                return self.api.call("sendPhoto",pa,photo=photo)
+            pa.update(text=body,parse_mode="HTML")
+            return self.api.call("editMessageText" if editing else "sendMessage",pa)
+        try:
+            try:
+                result=issue(edit)
+            except TelegramError as ex:
+                # Missing or outdated target: a fresh panel is safe only after Telegram rejected the edit.
+                if not edit or ex.code!=400 or not any(k in ex.description.lower() for k in ("message to edit", "can't be edited", "cannot be edited","message_id_invalid")): raise
+                edit=False
+                result=issue(False)
+        except TelegramError as ex:
+            if photo and fallback and ex.code in (400,413):
+                return self._render(uid,fallback,rows,force=True)
+            raise
+        mid=result.get("message_id",prev["mid"] if edit else 0) if isinstance(result,dict) else prev["mid"] if edit else 0
+        self.store.save_panel(uid,nonce,mid,kind)
+
+    def home(self,uid,force=False):
+        text=("<b>ПДД · ваша практика</b>\n\n"
+              "Пособие удобно читать. Здесь можно проверить, что вы действительно поняли.\n\n"
+              "<b>Решать билеты</b>\nВопрос и схема на одной чистой карточке. Не уверены? Отложите вопрос и вернитесь к нему позже. Ход сохранится.\n\n"
+              "<b>Работа над ошибками</b>\nПосле завершения вы увидите, где ошиблись и почему другой ответ верный. "
+              "Бот запомнит трудные темы и соберёт отдельную тренировку по вашим ответам.\n\n"
+              "Всё в Telegram, без отдельного приложения.\n"
+              "<i>Учебный тренажёр. Версия и источник банка: /source.</i>")
+        if self.bank.demo:
+            text="<b>ДЕМО · 1 авторский билет</b>\nНе официальные экзаменационные вопросы. Статистика демо ведётся отдельно.\n\n"+text
+        self._render(uid,text,[[(TICKETS,"tickets")],[(WEAK,"weak:0")]],force=force)
+
+    def source(self,uid):
+        paths=[self.bank.root/"data"/("demo_metadata.json" if self.bank.demo else "metadata.json")]
+        for q in (() if self.bank.demo else self.bank.by_id.values()):
+            img=q.get("image")
+            if img and re.match(r"^data/banks/[a-zA-Z0-9_-]+/images/",img):
+                paths.insert(0,(self.bank.root/img).parent.parent/"metadata.json")
+                break
+        meta={}
+        for path in paths:
+            if path.exists():
+                try: meta=json.loads(path.read_text(encoding="utf-8-sig"))
+                except (OSError,ValueError): continue
+                if isinstance(meta,dict): break
+                meta={}
+        sources=sorted({q["source"] for q in self.bank.by_id.values()})
+        edition=meta.get("edition") or ("Авторский учебный комплект · версия 1, не официальные билеты." if self.bank.demo else "Дата редакции поставщиком не указана.")
+        pub=meta.get("source") or "; ".join(sources[:3])
+        self._render(uid,"<b>О банке вопросов</b>\n\n"+f"Источник: {esc(str(pub)[:1400])}\n"
+                     +f"Редакция: {esc(str(edition)[:260])}\nБилетов: {len(self.bank.tickets)} · вопросов: {len(self.bank.by_id)}.\n"
+                     +"\nЭто самостоятельный учебный тренажёр, не сервис Дрома или Госавтоинспекции. "
+                     +"Актуальность редакции для экзамена сверяйте с Госавтоинспекцией.", [[("В меню","home")]])
+
+    def tickets(self,uid):
+        pairs=[(str(t),f"t:{t}") for t in self.bank.tickets]
+        head="Авторский учебный билет · демо" if self.bank.demo else "Билеты"
+        rows=chunks(pairs,5)
+        last=self.store.db.execute("SELECT sid FROM events WHERE uid=? ORDER BY seq DESC LIMIT 1",(uid,)).fetchone()
+        if last: rows.append([("Последний разбор",f"report:{last[0]}")])
+        self._render(uid,f"<b>{head}</b>\n\nВыберите номер. Если билет уже начат, вы вернётесь к сохранённому вопросу.",rows+[[("В меню","home")]])
+
+    def title(self,s):
+        prefix="Демо · " if self.bank.demo else ""
+        return prefix+(f"Билет {s.target}" if s.mode=="ticket" else ("Тренировка · "+s.target if s.target else "Повторить ошибки"))
+
+    def show(self,uid,s,review=False,review_pos=None):
+        i=review_pos if review else s.pos
+        if i is None or not 0<=i<len(s.ids): raise UserError("Вопрос не найден.")
+        q=self.bank.by_id[s.ids[i]]
+        ans=s.answers.get(q['id'])
+        number = f"{i+1}/{len(s.ids)}"
+        title=self.title(s)
+        short_title=("Демо · " if self.bank.demo else "")+(("Билет "+s.target) if s.mode=="ticket" else "Тренировка")
+        opttext="\n".join(f"{j+1}. {esc(a)}" for j,a in enumerate(q["options"]))
+        sid=s.sid
+        if review:
+            errs=self.store.wrong(s)
+            if i not in errs: raise UserError("Этот вопрос не входит в разбор ошибок.")
+            j=errs.index(i)
+            head=f"<b>{esc(short_title)} · разбор {j+1}/{len(errs)}</b>\nВопрос {i+1} · источник: билет {q['ticket']}, №{q['number']}"
+            detail=f"Ваш ответ: {ans+1}. {esc(q['options'][ans])}\n<b>Верно: {q['correct']+1}. {esc(q['options'][q['correct']])}</b>\n\n{esc(q['explanation'])}"
+            cap=head+"\n\n"+detail
+            # The full explanation is always available, even when Telegram's 1024-character caption is too short.
+            if len(cap)>990: cap=head+f"\n\nВаш выбор: {ans+1} · верный ответ: {q['correct']+1}.\nПолное объяснение: кнопка ниже."
+            rows=[[(lab,f"r:{sid}:{p}") for lab,p in [("‹ Ошибка",errs[j-1] if j else None),("Ошибка ›",errs[j+1] if j+1<len(errs) else None)] if p is not None],
+                  [("Объяснение текстом",f"ex:{sid}:{i}")],[("К результату",f"report:{sid}"),("В меню","home")]]
+            fallback=f"{head}\n\n{esc(q['question'])}\n{opttext}\n\n{detail}"
+        else:
+            head=f"<b>{esc(short_title)} · вопрос {number}</b>"
+            selected=f"Ваш выбор: {ans+1}. Его можно изменить." if ans is not None else "Выберите номер ответа."
+            cap=head+"\n"+f"Отвечено: {len(s.answers)} из {len(s.ids)}. {selected}"
+            if s.mode=="practice": cap+="\n"+f"Билет {q['ticket']} · вопрос {q['number']}"
+            rows=chunks([(f"{'✓ ' if ans==j else ''}{j+1}",f"a:{sid}:{i}:{j}") for j in range(len(q["options"]))],5)
+            nav=[]
+            if i>0: nav.append(("‹ Назад",f"q:{sid}:{i-1}"))
+            if i+1<len(s.ids): nav.append(("Далее ›",f"q:{sid}:{i+1}"))
+            if nav: rows.append(nav)
+            rows.extend([[("Номера вопросов",f"grid:{sid}"),("К пропущенному",f"skip:{sid}")],
+                         [("Завершить",f"f:{sid}"),("В меню","home")]])
+            fallback=f"{head}\n\n{esc(q['question'])}\n\n{opttext}\n\n{selected}"
+        photo=None
+        try:
+            from pdd_visual import render_question
+            photo=render_question(q,i+1,len(s.ids),short_title,selected=ans,review=review)
+        except (ImportError,OSError,ValueError,RuntimeError) as ex:
+            logging.warning("Не удалось собрать карточку %s: %s",q["id"],type(ex).__name__)
+        # An original traffic diagram is essential. If a composite fails, send the original as the photo.
+        if not photo and q.get("image"):
+            try:
+                from PIL import Image,ImageOps
+                with Image.open(self.bank.root/q["image"]) as im:
+                    original=ImageOps.exif_transpose(im).convert("RGB")
+                    original.thumbnail((1800,1800))
+                    mem=io.BytesIO(); original.save(mem,format="PNG"); photo=mem.getvalue()
+            except (OSError,ValueError,ImportError): pass
+            if photo: cap=fallback if len(fallback)<=990 else head+"\n\nОткройте текст вопроса ниже."
+        if q.get("image") and not photo:
+            fallback += "\n\n<i>Схема недоступна. Отложите этот вопрос и сообщите администратору.</i>"
+        elif q.get("image"):
+            fallback += "\n\n<i>Если схема не отображается, не угадывайте: вернитесь к этому вопросу позже.</i>"
+        if not review: rows.insert(-1,[("Текст вопроса",f"txt:{sid}:{i}")])
+        self._render(uid,cap if photo else self.safe_fallback(fallback),rows,photo=photo,fallback=self.safe_fallback(fallback))
+
+    @staticmethod
+    def safe_fallback(text):
+        # The complete question/explanation for nonstandard long banks can be read in paginated text.
+        return text if len(text)<=3900 else "<b>Длинная карточка</b>\nОткройте текст вопроса или объяснение кнопкой ниже."
+
+    def longtext(self,uid,s,i,review,page=0):
+        if not 0<=i<len(s.ids): raise UserError("Вопрос не найден.")
+        q=self.bank.by_id[s.ids[i]]
+        if review:
+            if i not in self.store.wrong(s): raise UserError("Разбор недоступен.")
+        elif s.finished or i!=s.pos: raise UserError("Эта карточка уже не активна.")
+        lines=[f"Билет {q['ticket']} · вопрос {q['number']}", "",q["question"],"",*[f"{j+1}. {a}" for j,a in enumerate(q["options"])]]
+        if review:
+            sel=s.answers[s.ids[i]]
+            lines+=["",f"Ваш выбор: {sel+1}. {q['options'][sel]}",f"Верный ответ: {q['correct']+1}. {q['options'][q['correct']]}","",q["explanation"]]
+        text="\n".join(lines)
+        pages=chunks(text,2200)
+        if not 0<=page<len(pages): raise UserError("Страница не найдена.")
+        prefix=f"{'ex' if review else 'txt'}:{s.sid}:{i}"
+        nav=[]
+        if page>0: nav.append(("‹ Предыдущая",prefix+f":{page-1}"))
+        if page+1<len(pages): nav.append(("Читать дальше ›",prefix+f":{page+1}"))
+        rows=[nav,[("К карточке",f"{'r' if review else 'q'}:{s.sid}:{i}"),("В меню","home")]]
+        self._render(uid,esc(pages[page]),rows)
+
+    def grid(self,uid,s):
+        if s.finished: return self.report(uid,s)
+        rows=chunks([(f"{'✓ ' if qid in s.answers else ''}{i+1}",f"q:{s.sid}:{i}") for i,qid in enumerate(s.ids)],5)
+        rows.extend([[("К пропущенному",f"skip:{s.sid}"),("Завершить",f"f:{s.sid}")],[("В меню","home")]])
+        self._render(uid,f"<b>{esc(self.title(s))}</b>\n\nОтвечено {len(s.answers)} из {len(s.ids)}. Галочка означает, что вариант уже выбран. Ответ можно изменить.",rows)
+
+    def report(self,uid,s):
+        errs=self.store.wrong(s)
+        desc=(f"Ошибки: {', '.join(str(i+1) for i in errs)}. Откройте номер для разбора." if errs else "Без ошибок. Все ответы верны.")
+        rows=chunks([(str(i+1),f"r:{s.sid}:{i}") for i in errs],5)
+        if s.mode=="ticket": rows.append([("Решить ещё раз",f"t:{s.target}"),("Другой билет","tickets")])
+        rows.extend([[(WEAK,"weak:0")],[("В меню","home")]])
+        self._render(uid,f"<b>{esc(self.title(s))} · результат</b>\n\nВерно: {len(s.ids)-len(errs)} из {len(s.ids)}. Неверно: {len(errs)}.\n\n{desc}",rows)
+
+    def weak(self,uid,page=0):
+        stats=self.store.topic_stats(uid)
+        if not stats:
+            return self._render(uid,"<b>Работа над ошибками</b>\n\nПока нет ошибок в завершённых попытках. Решите билет, и здесь появятся темы для повторения.",[[(TICKETS,"tickets")],[("В меню","home")]])
+        pages=chunks(stats,7)
+        if not 0<=page<len(pages): raise UserError("Страница не найдена.")
+        lines=["<b>Работа над ошибками</b>","","Сначала темы с большей долей ошибок. При равной доле выше та, где ошибок больше."]
+        rows=[]
+        for idx,(t,w,n) in enumerate(pages[page],1):
+            lines.append(f"{idx}. <b>{esc(t)}</b> · {w}/{n} ({100*w/n:.0f}%)")
+            rows.append([(f"{idx} · {t[:48]}",f"theme:{self.bank.topics.index(t)}")])
+        lines+=["","Дробь = ошибки / ответы. Тренировка: до 20 вопросов. Сначала недавние и частые ошибки, затем другие вопросы выбранной темы."]
+        qs=self.store.question_stats(uid)
+        difficult=sorted([(qid,w,n,last) for qid,(w,n,last) in qs.items() if w],key=lambda x:(-x[1],-x[1]/x[2],not x[3],x[0]))[:3]
+        if difficult:
+            lines+=["","<b>Чаще всего ошибались</b>"]
+            for id_,w,n,_ in difficult:
+                q=self.bank.by_id[id_]
+                lines.append(f"Билет {q['ticket']}, вопрос {q['number']} · {w}/{n}")
+        nav=[]
+        if page: nav.append(("‹ Темы",f"weak:{page-1}"))
+        if page+1<len(pages): nav.append(("Темы ›",f"weak:{page+1}"))
+        rows.extend([nav,[("Повторить ошибки по всем темам","drill")],[("В меню","home")]])
+        self._render(uid,"\n".join(lines),rows)
+
+    def dispatch(self,uid,action):
+        p=action.split(":")
+        cmd=p[0]
+        if cmd=="home": return self.home(uid)
+        if cmd=="tickets": return self.tickets(uid)
+        if cmd=="t" and len(p)==2: return self.show(uid,self.store.ticket(uid,int(p[1])))
+        if cmd=="weak" and len(p)==2: return self.weak(uid,int(p[1]))
+        if cmd=="theme" and len(p)==2 and 0<=int(p[1])<len(self.bank.topics): return self.show(uid,self.store.practice(uid,self.bank.topics[int(p[1])]))
+        if cmd=="drill" and len(p)==1: return self.show(uid,self.store.practice(uid,None))
+        if cmd in {"q","a","f","r","ex","txt","report","skip","grid"} and len(p)>=2:
+            s=self.store.get(uid,p[1])
+            if cmd=="f" and len(p)==2: return self.report(uid,self.store.finish(uid,s.sid))
+            if cmd=="report" and len(p)==2: return self.report(uid,s)
+            if cmd=="r" and len(p)==3: return self.show(uid,s,True,int(p[2]))
+            if cmd in ("txt","ex") and len(p) in (3,4): return self.longtext(uid,s,int(p[2]),cmd=="ex",int(p[3]) if len(p)==4 else 0)
+            if s.finished: raise UserError("Попытка уже завершена. Откройте результат.")
+            if cmd=="q" and len(p)==3: return self.show(uid,self.store.move(uid,s.sid,int(p[2])))
+            if cmd=="a" and len(p)==4:
+                pos,choice=int(p[2]),int(p[3])
+                # On a temporary network failure the answer may be committed before the next
+                # screen is delivered. A retry of that exact callback restores the current card.
+                if 0<=pos<len(s.ids) and pos!=s.pos and s.answers.get(s.ids[pos])==choice:
+                    return self.show(uid,s)
+                s=self.store.answer(uid,s.sid,pos,choice)
+                nxt=self.store.next_gap(s)
+                if nxt is None: return self.grid(uid,s)
+                return self.show(uid,self.store.move(uid,s.sid,nxt))
+            if cmd=="grid" and len(p)==2: return self.grid(uid,s)
+            if cmd=="skip" and len(p)==2:
+                nxt=self.store.next_gap(s)
+                if nxt is None: return self.grid(uid,s)
+                return self.show(uid,self.store.move(uid,s.sid,nxt))
+        raise UserError("Кнопка больше не доступна. Откройте /start.")
+
+    def cb_answer(self,cbid,text="",alert=False):
+        try: self.api.call("answerCallbackQuery",{"callback_query_id":cbid,"text":text[:195],"show_alert":bool(alert)})
+        except TelegramError as ex:
+            if ex.code!=400: raise
+
+    def handle(self,update):
+        msg=update.get("message") or {}
+        cb=update.get("callback_query") or {}
+        if cb:
+            m=cb.get("message") or {}; chat=m.get("chat") or {}
+            uid=(cb.get("from") or {}).get("id")
+            if type(uid) is not int or chat.get("type")!="private" or uid!=chat.get("id"):
+                self.cb_answer(cb["id"],"Бот работает только в личном чате.",True); return
+            nonce,_,action=str(cb.get("data") or "").partition(":")
+            panel=self.store.panel(uid)
+            if not panel or nonce!=panel["nonce"] or (panel["mid"] and m.get("message_id")!=panel["mid"]):
+                self.cb_answer(cb["id"],"Это старая карточка. Используйте последнюю или /start.",True); return
+            try: self.dispatch(uid,action)
+            except UserError as ex: self.cb_answer(cb["id"],str(ex),True); return
+            except (ValueError,IndexError) as ex:
+                logging.info("Некорректная кнопка (%s)",type(ex).__name__)
+                self.cb_answer(cb["id"],"Карточка недоступна. Откройте /start.",True); return
+            self.cb_answer(cb["id"]); return
+        chat=msg.get("chat") or {}
+        uid=(msg.get("from") or {}).get("id")
+        if type(uid) is not int or chat.get("type")!="private" or uid!=chat.get("id"): return
+        text=msg.get("text") or ""
+        if text.split("@",1)[0].split(" ",1)[0] == "/source": return self.source(uid)
+        if text in ("/tickets",TICKETS): return self.tickets(uid)
+        if text in ("/mistakes",WEAK): return self.weak(uid)
+        return self.home(uid,force=True)
+
+
+def preflight(bank):
+    from PIL import Image
+    from pdd_visual import render_question
+    paths={q["image"] for q in bank.by_id.values() if q.get("image")}
+    for rel in paths:
+        with Image.open(bank.root/rel) as im: im.verify()
+    chosen=list(bank.by_id.values())[:1]
+    illustrated=next((q for q in bank.by_id.values() if q.get("image")),None)
+    if illustrated and illustrated not in chosen: chosen.append(illustrated)
+    for q in chosen:
+        data=render_question(q,q["number"],len(bank.tickets[q["ticket"]]),f"Билет {q['ticket']}")
+        with Image.open(io.BytesIO(data)) as im:
+            if im.format!="PNG" or min(im.size)<1: raise ValueError("Карточка не является PNG")
+            im.verify()
+    print(f"Билетов: {len(bank.tickets)}; вопросов: {len(bank.by_id)}; тем: {len(bank.topics)}; файлов иллюстраций: {len(paths)}. Карточка PNG: OK.")
+
+
+def poll(api,store):
+    app=App(api,store)
+    me=api.call("getMe",{})
+    hook=api.call("getWebhookInfo",{})
+    if hook.get("url"):
+        raise ValueError("Для этого токена уже задан webhook. Используйте отдельного бота или отключите webhook самостоятельно.")
+    logging.info("Long polling включён для @%s",me.get("username","?"))
+    offset=0
+    backoff=1
+    while True:
+        try:
+            updates=api.call("getUpdates",{"offset":offset,"timeout":25,"allowed_updates":["message","callback_query"]}) or []
+            for u in updates:
+                try: app.handle(u)
+                except TelegramError as ex:
+                    if ex.code not in (400,403): raise
+                    logging.warning("Не доставлено обновление %s: API %s",u.get("update_id"),ex.code)
+                offset=int(u["update_id"])+1
+            backoff=1
+        except TelegramError as ex:
+            if ex.code in (401,404,409):
+                raise ValueError("Неверный токен или уже запущена другая копия бота (Telegram %d)." % ex.code) from None
+            delay=max(1,int(ex.delay or backoff)); logging.warning("Telegram %s, повтор через %d с",ex.code,delay); time.sleep(delay); backoff=min(30,backoff*2)
+        except ConnectionError as ex:
+            logging.warning("%s. Повтор через %d с.",ex,backoff); time.sleep(backoff); backoff=min(30,backoff*2)
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description="Telegram-тренажёр ПДД, категории АВМ")
+    parser.add_argument("--check",action="store_true",help="Проверить банк и иллюстрации без токена и интернета")
+    group=parser.add_mutually_exclusive_group()
+    group.add_argument("--bank",type=Path,help="Путь к полному нормализованному банку JSON")
+    group.add_argument("--demo",action="store_true",help="Отдельный демонстрационный режим: 1 авторский билет; не официальный банк")
+    a=parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO,format="%(levelname)s: %(message)s")
+    try:
+        a.bank=ROOT/"data"/"demo_questions.json" if a.demo else a.bank or ROOT/"data"/"questions.json"
+        if not a.bank.is_file():
+            raise ValueError(f"Файл банка не установлен: {a.bank.name}. Установите разрешённый комплект командой python tools/import_bank.py ПАПКА_КОМПЛЕКТА . Для ознакомления: python bot.py --demo. Подробности: data/IMPORT.md.")
+        bank=Bank.load(a.bank,strict=not a.demo,root=ROOT)
+        bank.demo=a.demo
+        if not a.demo and not any(q["image"] for q in bank.by_id.values()):
+            raise ValueError("Полный банк АВМ содержит задания со схемами, но не приложено ни одной иллюстрации. Проверьте комплект.")
+        if a.demo:
+            if set(bank.tickets)!={1} or len(bank.by_id)!=20:
+                raise ValueError("Для демо необходим ровно 1 авторский билет из 20 вопросов.")
+            print("ДЕМО: авторский учебный билет · не официальный.",flush=True)
+        if a.check:
+            preflight(bank); return 0
+        token=os.getenv("BOT_TOKEN","").strip()
+        if not token: raise ValueError("Задайте секрет BOT_TOKEN в переменных окружения хостинга.")
+        normal_path=Path(os.getenv("DB_PATH") or ROOT/"data"/"progress.sqlite3")
+        # A custom persistent volume for production also hosts the sibling demo DB by default.
+        demo_path=Path(os.getenv("DEMO_DB_PATH") or normal_path.with_name("demo_progress.sqlite3"))
+        if demo_path.resolve()==normal_path.resolve():
+            raise ValueError("DB_PATH и DEMO_DB_PATH должны указывать на разные файлы.")
+        store=Store(demo_path if a.demo else normal_path,bank)
+        try: poll(Telegram(token),store)
+        finally: store.db.close()
+    except KeyboardInterrupt:
+        return 0
+    except (ValueError,OSError,RuntimeError,ImportError,sqlite3.Error,TelegramError) as err:
+        print(f"Запуск остановлен: {err}",file=sys.stderr); return 2
+    return 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main())
